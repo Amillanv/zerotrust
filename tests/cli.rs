@@ -3321,3 +3321,491 @@ fn verify_with_the_lowest_expected_number_finds_an_old_copy_of_the_anchor() {
     }
     assert!(!anchor.join("seals/3").exists() && !anchor.join("new").exists());
 }
+
+/// A section `validate` in a good form (SPEC.md, the row of Stage 3 and decision 10). It has
+/// a comment and an empty line between two arguments, the argument `--`, and each sign that
+/// an argument can have. It has two arguments that are not text for a YAML reader: zerotrust
+/// starts each argument as the text that the owner wrote.
+const VALIDATE: &str = "\
+validate:
+  submission: candidate/
+  outputs: outputs/
+  seconds: 20
+  files: 4
+  bytes: 1000000
+  execute:
+    - /bin/sh
+    - run.sh
+    # The submission gets the data as read-only.
+    - --volume=./data:/work/data:ro
+
+    - image@sha256:5b07
+  evaluate:
+    - /bin/sh
+    - judge.sh
+    - --strict
+    - --seed=7,8
+  stop:
+    - /usr/bin/true
+    - --
+    # zerotrust reads each argument as text. For a YAML reader, these two are 7 and true.
+    - 007
+    - yes
+";
+
+/// The section `validate` is a part of the policy that the owner seals. `seal` reads it, and
+/// `verify` gives PASS. An agent that changes one argument in the policy of the project gets
+/// FAIL. Here the data loses `:ro`: the sign that makes it read-only in a box.
+#[test]
+fn the_section_validate_is_in_the_seal_and_a_changed_argument_gives_fail() {
+    let (project, anchor) = iris_project("validate_sealed");
+    let policy = format!("{IRIS_POLICY}{VALIDATE}");
+    fs::write(project.join("zerotrust.yaml"), &policy).unwrap();
+    let fingerprint = real_fingerprint(&owner_key(&anchor).with_extension("pub"));
+    let added = format!("seal 1 is in the anchor. Protected files: 1. Key: {fingerprint}\n");
+    assert_eq!(seal(&project, &anchor), (0, added));
+    let sealed = fs::read_to_string(anchor.join("seals/1/policy")).unwrap();
+    assert_eq!(sealed, policy);
+    let pass = format!("PASS seal 1 {fingerprint}\n");
+    assert_eq!(verify(&project, &anchor), (0, pass));
+    let changed = policy.replace("/work/data:ro", "/work/data");
+    assert_ne!(changed, policy);
+    fs::write(project.join("zerotrust.yaml"), changed).unwrap();
+    let fail = "FAIL zerotrust.yaml: the policy changed\n".to_string();
+    assert_eq!(verify(&project, &anchor), (1, fail));
+}
+
+/// Before the owner signs, `seal` shows each change of the section `validate` (SPEC.md, the
+/// row of Stage 3): a folder, a limit, and an argument with its number. The number shows a
+/// changed order: here two arguments of `evaluate` change places. As for a rule, each line
+/// that goes away comes first. A policy that loses the section shows each line of it, and so
+/// does a policy that gets one.
+#[test]
+fn seal_shows_each_change_of_the_section_validate() {
+    let (project, anchor) = iris_project("seal_block_validate");
+    let write = |section: &str| {
+        let text = format!("{IRIS_POLICY}{section}");
+        fs::write(project.join("zerotrust.yaml"), text).unwrap()
+    };
+    let fingerprint = real_fingerprint(&owner_key(&anchor).with_extension("pub"));
+    let lines = |what: &str, items: &[&str]| -> String {
+        let line = |item: &&str| format!("~ zerotrust.yaml: the policy {what} {item}\n");
+        items.iter().map(line).collect()
+    };
+    // The output of `seal` when the policy is the only difference.
+    let block = |number: u64, lines: String| {
+        format!(
+            "From seal {} to the new seal {number}: 1 difference\n\
+            ~ zerotrust.yaml: the policy changed\n\
+            {lines}{}\
+            seal {number} is in the anchor. Protected files: 1. Key: {fingerprint}\n",
+            number - 1,
+            approve_line(number)
+        )
+    };
+    write(VALIDATE);
+    assert_eq!(seal(&project, &anchor).0, 0);
+    let changed = VALIDATE
+        .replace("outputs: outputs/", "outputs: results/")
+        .replace("seconds: 20", "seconds: 30")
+        .replace("/work/data:ro", "/work/data")
+        .replace(
+            "--strict\n    - --seed=7,8\n",
+            "--seed=7,8\n    - --strict\n",
+        )
+        .replace("    - yes\n", "    - yes\n    - box\n");
+    write(&changed);
+    let removed = [
+        "the line `outputs: outputs/` of `validate`",
+        "the line `seconds: 20` of `validate`",
+        "the argument 3 of `execute`: --volume=./data:/work/data:ro",
+        "the argument 3 of `evaluate`: --strict",
+        "the argument 4 of `evaluate`: --seed=7,8",
+    ];
+    let added = [
+        "the line `outputs: results/` of `validate`",
+        "the line `seconds: 30` of `validate`",
+        "the argument 3 of `execute`: --volume=./data:/work/data",
+        "the argument 3 of `evaluate`: --seed=7,8",
+        "the argument 4 of `evaluate`: --strict",
+        "the argument 5 of `stop`: box",
+    ];
+    let expected = block(2, lines("removes", &removed) + &lines("adds", &added));
+    assert_eq!(seal(&project, &anchor), (0, expected));
+    // The policy loses the section, and then it gets the section again.
+    let all = [
+        "the line `submission: candidate/` of `validate`",
+        "the line `outputs: results/` of `validate`",
+        "the line `seconds: 30` of `validate`",
+        "the line `files: 4` of `validate`",
+        "the line `bytes: 1000000` of `validate`",
+        "the argument 1 of `execute`: /bin/sh",
+        "the argument 2 of `execute`: run.sh",
+        "the argument 3 of `execute`: --volume=./data:/work/data",
+        "the argument 4 of `execute`: image@sha256:5b07",
+        "the argument 1 of `evaluate`: /bin/sh",
+        "the argument 2 of `evaluate`: judge.sh",
+        "the argument 3 of `evaluate`: --seed=7,8",
+        "the argument 4 of `evaluate`: --strict",
+        "the argument 1 of `stop`: /usr/bin/true",
+        "the argument 2 of `stop`: --",
+        "the argument 3 of `stop`: 007",
+        "the argument 4 of `stop`: yes",
+        "the argument 5 of `stop`: box",
+    ];
+    write("");
+    let expected = block(3, lines("removes", &all));
+    assert_eq!(seal(&project, &anchor), (0, expected));
+    write(&changed);
+    let expected = block(4, lines("adds", &all));
+    assert_eq!(seal(&project, &anchor), (0, expected));
+}
+
+/// The lines of each key of a section `validate` in a good form. A test changes the lines of
+/// one key.
+const VALIDATE_KEYS: [(&str, &str); 8] = [
+    ("submission", "  submission: candidate/\n"),
+    ("outputs", "  outputs: outputs/\n"),
+    ("seconds", "  seconds: 20\n"),
+    ("files", "  files: 4\n"),
+    ("bytes", "  bytes: 1000000\n"),
+    ("execute", "  execute:\n    - /bin/sh\n    - run.sh\n"),
+    ("evaluate", "  evaluate:\n    - /bin/sh\n    - judge.sh\n"),
+    ("stop", "  stop:\n    - /usr/bin/true\n"),
+];
+
+/// Runs `seal` for a policy that protects `data/` and has the section of `VALIDATE_KEYS`. The
+/// lines of one key are these lines. Gives what `seal_policy` gives.
+fn seal_section_with(name: &str, key: &str, lines: &str) -> (i32, String) {
+    let mut section = String::new();
+    for (other, good) in VALIDATE_KEYS {
+        section += if other == key { lines } else { good };
+    }
+    seal_policy(name, &format!("{IRIS_POLICY}validate:\n{section}"))
+}
+
+/// The owner can protect a file in the folder of the submission, for example the script that
+/// starts the work of the agent. `seal` reads that policy, and one changed byte of the file
+/// gives FAIL. The folder of the outputs is different: a box writes it, and it has no
+/// protected file.
+#[test]
+fn a_protected_file_can_be_in_the_submission() {
+    let (project, anchor) = iris_project("validate_protected_submission");
+    fs::create_dir(project.join("candidate")).unwrap();
+    fs::write(project.join("candidate/run.sh"), "python3 solve.py\n").unwrap();
+    let policy = format!("{IRIS_POLICY}  candidate/run.sh: immutable\n{VALIDATE}");
+    fs::write(project.join("zerotrust.yaml"), policy).unwrap();
+    assert_eq!(seal(&project, &anchor).0, 0);
+    assert_eq!(verify(&project, &anchor).0, 0);
+    fs::write(project.join("candidate/run.sh"), "python3 solve.pz\n").unwrap();
+    let fail = "FAIL candidate/run.sh: changed, block 1\n".to_string();
+    assert_eq!(verify(&project, &anchor), (1, fail));
+}
+
+/// A section `validate` must have each of its eight keys (SPEC.md, the row of Stage 3). A
+/// limit that is absent must not mean "no limit", and a command that is absent must not mean
+/// "no command". `seal` stops with ERROR, and the line names the key.
+#[test]
+fn each_key_of_the_section_validate_must_be_there() {
+    // With each key, the policy is good: the line is about the anchor.
+    let (status, output) = seal_section_with("validate_each_key", "", "");
+    assert_eq!(status, 2);
+    assert!(output.starts_with("ERROR no anchor"), "{output}");
+    for (key, _) in VALIDATE_KEYS {
+        let (status, output) = seal_section_with(&format!("validate_no_{key}"), key, "");
+        let cause = format!("the section `validate`: the key `{key}` is absent");
+        assert_eq!(status, 2, "{key}: {output}");
+        assert!(
+            output.starts_with("ERROR ") && output.contains(&cause),
+            "{key}: {output}"
+        );
+    }
+    // A section with no key is not a section with no rule.
+    let text = format!("{IRIS_POLICY}validate:\n");
+    let (status, output) = seal_policy("validate_no_key", &text);
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("ERROR ") && output.contains("is absent"),
+        "{output}"
+    );
+}
+
+/// Each value of the section `validate` must be in the subset. A folder is a path in the
+/// project that ends with `/`. It has no file of a protected path or of the other folder. A
+/// limit is a number from 1 in one form. A command is a list, and its first argument is the
+/// absolute path of a program. An argument has only the permitted characters: zerotrust
+/// starts it as it is, and the file needs no rule for quotes, for a space, or for a shell
+/// (SPEC.md, decision 10). `seal` must stop with ERROR, and the line must name the cause.
+#[test]
+fn a_section_validate_that_is_not_in_the_subset_gives_error() {
+    let unknown = "  seconds: 20\n  network: none\n";
+    let two_commands = "  stop:\n    - /usr/bin/true\n  stop:\n    - /usr/bin/false\n";
+    let cases = [
+        (
+            "unknown_key",
+            "seconds",
+            unknown,
+            "`network: none` is not a line of `validate`",
+        ),
+        (
+            "key_two_times",
+            "files",
+            "  files: 4\n  files: 5\n",
+            "two times",
+        ),
+        ("command_two_times", "stop", two_commands, "two times"),
+        (
+            "limit_0",
+            "seconds",
+            "  seconds: 0\n",
+            "`seconds: 0` is not a line of `validate`",
+        ),
+        (
+            "limit_with_a_0_first",
+            "files",
+            "  files: 007\n",
+            "`files: 007` is not a line of `validate`",
+        ),
+        (
+            "limit_with_a_sign",
+            "files",
+            "  files: +4\n",
+            "`files: +4` is not a line of `validate`",
+        ),
+        (
+            "limit_below_0",
+            "files",
+            "  files: -4\n",
+            "`files: -4` is not a line of `validate`",
+        ),
+        (
+            "limit_with_a_point",
+            "seconds",
+            "  seconds: 1.5\n",
+            "`seconds: 1.5` is not a line of `validate`",
+        ),
+        (
+            "limit_as_a_word",
+            "seconds",
+            "  seconds: ten\n",
+            "`seconds: ten` is not a line of `validate`",
+        ),
+        (
+            "limit_too_large",
+            "bytes",
+            "  bytes: 18446744073709551616\n",
+            "`bytes: 18446744073709551616` is not a line of `validate`",
+        ),
+        (
+            "limit_with_no_value",
+            "bytes",
+            "  bytes:\n",
+            "`bytes:` is not a line of `validate`",
+        ),
+        (
+            "argument_below_a_limit",
+            "bytes",
+            "  bytes: 5\n    - 5\n",
+            "key: value",
+        ),
+        (
+            "folder_with_no_slash",
+            "submission",
+            "  submission: candidate\n",
+            "`submission: candidate` is not a line of `validate`",
+        ),
+        (
+            "folder_with_no_value",
+            "outputs",
+            "  outputs:\n",
+            "`outputs:` is not a line of `validate`",
+        ),
+        (
+            "folder_outside",
+            "submission",
+            "  submission: ../candidate/\n",
+            "stay in the project",
+        ),
+        (
+            "folder_absolute",
+            "outputs",
+            "  outputs: /tmp/outputs/\n",
+            "relative",
+        ),
+        (
+            "folder_with_a_space",
+            "submission",
+            "  submission: my work/\n",
+            "can have only",
+        ),
+        (
+            "outputs_in_a_protected_folder",
+            "outputs",
+            "  outputs: data/outputs/\n",
+            "inside",
+        ),
+        (
+            "outputs_is_a_protected_folder",
+            "outputs",
+            "  outputs: data/\n",
+            "two times",
+        ),
+        (
+            "outputs_in_the_submission",
+            "outputs",
+            "  outputs: candidate/outputs/\n",
+            "inside",
+        ),
+        (
+            "one_folder_for_the_two",
+            "outputs",
+            "  outputs: candidate/\n",
+            "two times",
+        ),
+        (
+            "command_on_one_line",
+            "stop",
+            "  stop: /usr/bin/true\n",
+            "`stop: /usr/bin/true` is not a line of `validate`",
+        ),
+        (
+            "command_with_no_argument",
+            "stop",
+            "  stop:\n",
+            "the command `stop` has no argument",
+        ),
+        (
+            "program_with_no_path",
+            "execute",
+            "  execute:\n    - sh\n    - run.sh\n",
+            "absolute path",
+        ),
+        (
+            "program_with_a_relative_path",
+            "execute",
+            "  execute:\n    - ./run.sh\n",
+            "absolute path",
+        ),
+        // A path that ends with `/` names a folder. A path with `.`, `..`, or `//` is a second
+        // form of a path: the owner signs one form.
+        (
+            "program_is_the_root",
+            "stop",
+            "  stop:\n    - /\n",
+            "absolute path",
+        ),
+        (
+            "program_is_a_folder",
+            "stop",
+            "  stop:\n    - /usr/bin/\n",
+            "absolute path",
+        ),
+        (
+            "program_with_two_dots",
+            "stop",
+            "  stop:\n    - /usr/../bin/true\n",
+            "absolute path",
+        ),
+        (
+            "program_with_one_dot",
+            "stop",
+            "  stop:\n    - /usr/./bin/true\n",
+            "absolute path",
+        ),
+        (
+            "program_with_two_slashes",
+            "stop",
+            "  stop:\n    - /usr//bin/true\n",
+            "absolute path",
+        ),
+    ];
+    for (name, key, lines, cause) in cases {
+        let (status, output) = seal_section_with(&format!("validate_{name}"), key, lines);
+        assert_eq!(status, 2, "{name}: {output}");
+        assert!(
+            output.starts_with("ERROR ") && output.contains(cause),
+            "{name}: {output}"
+        );
+    }
+    // Each of these lines comes after the program of `execute`.
+    let permitted = "An argument can have only ASCII letters, digits, and the signs";
+    let arguments = [
+        ("a_space", "    - a b\n", permitted),
+        ("quotes", "    - \"a\"\n", permitted),
+        ("a_variable", "    - $HOME\n", permitted),
+        ("a_semicolon", "    - a;b\n", permitted),
+        ("a_star", "    - *\n", permitted),
+        ("a_comment_sign", "    - a#b\n", permitted),
+        ("brackets", "    - [a]\n", permitted),
+        ("a_backslash", "    - a\\b\n", permitted),
+        ("a_letter_that_is_not_ascii", "    - caf\u{e9}\n", permitted),
+        ("two_spaces_after_the_hyphen", "    -  a\n", permitted),
+        // In YAML, each of these is not a text, or it is more than one text.
+        ("only_a_hyphen", "    - -\n", permitted),
+        ("an_at_sign_first", "    - @a\n", permitted),
+        ("a_colon_first", "    - :a\n", permitted),
+        ("a_comma_first", "    - ,a\n", permitted),
+        ("an_equals_sign_first", "    - =a\n", permitted),
+        ("a_colon_last", "    - a:\n", permitted),
+        ("a_colon_and_a_space", "    - a: b\n", permitted),
+        ("two_spaces_before_it", "  - a\n", "four spaces"),
+        ("six_spaces_before_it", "      - a\n", "four spaces"),
+        ("a_tab", "    - a\tb\n", "has a tab"),
+    ];
+    for (name, line, cause) in arguments {
+        let lines = format!("  execute:\n    - /bin/sh\n{line}");
+        let name = format!("validate_argument_{name}");
+        let (status, output) = seal_section_with(&name, "execute", &lines);
+        assert_eq!(status, 2, "{name}: {output}");
+        assert!(
+            output.starts_with("ERROR ") && output.contains(cause),
+            "{name}: {output}"
+        );
+    }
+    // An argument comes only directly below its command. Here a limit is between the program
+    // of `execute` and the next argument: that argument must not go to `execute`.
+    let moved = VALIDATE
+        .replace("  seconds: 20\n", "")
+        .replace("    - run.sh\n", "  seconds: 20\n    - run.sh\n");
+    assert!(moved.contains("    - /bin/sh\n  seconds: 20\n    - run.sh\n"));
+    let cases = [
+        (
+            "protected_file_in_the_outputs",
+            format!("{IRIS_POLICY}  outputs/keep.csv: immutable\n{VALIDATE}"),
+            "inside",
+        ),
+        (
+            "argument_after_the_next_key",
+            format!("{IRIS_POLICY}{moved}"),
+            "key: value",
+        ),
+        (
+            "section_two_times",
+            format!("{IRIS_POLICY}{VALIDATE}{VALIDATE}"),
+            "two times",
+        ),
+        (
+            "section_with_a_value",
+            format!("{IRIS_POLICY}validate: yes\n"),
+            "alone on its line",
+        ),
+        (
+            "key_with_no_section",
+            format!("{IRIS_POLICY}seconds: 20\n"),
+            "unknown key",
+        ),
+    ];
+    for (name, text, cause) in cases {
+        let (status, output) = seal_policy(&format!("validate_{name}"), &text);
+        assert_eq!(status, 2, "{name}: {output}");
+        assert!(
+            output.starts_with("ERROR ") && output.contains(cause),
+            "{name}: {output}"
+        );
+    }
+    // The section can come before `protected:`. The line is about the anchor.
+    let text = format!("version: 1\n{VALIDATE}protected:\n  data/: immutable\n");
+    let (status, output) = seal_policy("validate_before_protected", &text);
+    assert_eq!(status, 2);
+    assert!(output.starts_with("ERROR no anchor"), "{output}");
+}

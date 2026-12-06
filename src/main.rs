@@ -163,21 +163,21 @@ fn policy_bytes() -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-/// Reads the policy of the project. Gives its text and its protected paths.
-fn read_policy() -> Result<(String, Vec<String>), String> {
+/// Reads the policy of the project. Gives its text and what it says.
+fn read_policy() -> Result<(String, policy::Rules), String> {
     let name = policy::FILE;
     let bytes = policy_bytes()?
         .ok_or_else(|| format!("{name} is absent. Run `zerotrust init` in the project."))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{name} is not UTF-8 text. Write it again as plain text."))?;
-    let paths = policy::parse(&text)?;
-    Ok((text, paths))
+    let rules = policy::parse(&text)?;
+    Ok((text, rules))
 }
 
 /// Adds the next seal to the anchor: a copy of the policy, the manifest of the data, and the
 /// signature of the owner.
 fn seal(flag: Option<&str>, key_file: &str) -> Result<ExitCode, String> {
-    let (policy, paths) = read_policy()?;
+    let (policy, rules) = read_policy()?;
     let anchor = anchor::find(flag)?;
     let key = anchor_key(&anchor)?;
     // The passphrase is the approval of the owner (SPEC.md, decision 9).
@@ -189,7 +189,7 @@ fn seal(flag: Option<&str>, key_file: &str) -> Result<ExitCode, String> {
     // The work folder comes first: it is the lock. Thus the number, the files, and the
     // signature are from one `seal`. An error deletes the folder, and the anchor has no change.
     let new = anchor::begin(&anchor)?;
-    let result = sign(&anchor, &new, &policy, &paths, &key, key_file);
+    let result = sign(&anchor, &new, &policy, &rules, &key, key_file);
     if result.is_err() {
         let _ = fs::remove_dir_all(&new);
     }
@@ -203,7 +203,7 @@ fn sign(
     anchor: &Path,
     new: &Path,
     policy: &str,
-    paths: &[String],
+    rules: &policy::Rules,
     key: &[u8],
     key_file: &str,
 ) -> Result<ExitCode, String> {
@@ -223,12 +223,12 @@ fn sign(
         1 => None,
         _ => Some(anchor::read(anchor, number - 1, "seal")?),
     };
-    let manifest = manifest::build(paths, true)?;
+    let manifest = manifest::build(&rules.paths, true)?;
     let count = manifest.matches("\nfile ").count();
     // The block comes from the bytes that the owner signs below, and it comes before
     // `ssh-keygen` runs: the passphrase is the approval. The first seal has no block.
     if let Some(sealed) = &newest {
-        show_differences(number, sealed, policy, paths, &manifest)?;
+        show_differences(number, sealed, policy, rules, &manifest)?;
     }
     let (policy, manifest) = (policy.as_bytes(), manifest.as_bytes());
     let text = seal::text(number, policy, manifest, before.as_deref());
@@ -256,14 +256,14 @@ fn sign(
 }
 
 /// Shows the block of `seal`: each difference between the newest seal and the new policy and
-/// manifest. As in `verify`, the policy is a difference if its bytes differ. `rules` are the
-/// paths of the new policy.
+/// manifest. As in `verify`, the policy is a difference if its bytes differ. `rules` is what
+/// the new policy says.
 /// No line starts with a path. Thus a file name cannot make a line that looks like a verdict.
 fn show_differences(
     number: u64,
     sealed: &(Vec<u8>, Vec<u8>),
     policy: &str,
-    rules: &[String],
+    rules: &policy::Rules,
     manifest: &str,
 ) -> Result<(), String> {
     let (sealed_policy, sealed) = sealed;
@@ -298,16 +298,14 @@ fn show_differences(
     if policy_changed {
         let name = policy::FILE;
         line(&format!("~ {name}: the policy changed"));
-        // A set answers in one step. Thus the time does not grow with the square of the
-        // number of rules.
-        let was: HashSet<&String> = sealed_rules.iter().collect();
-        let is: HashSet<&String> = rules.iter().collect();
-        // A rule that goes away is the most important change: it comes first.
-        for (what, from, other) in [("removes", &sealed_rules[..], &is), ("adds", rules, &was)] {
-            for rule in from.iter().filter(|rule| !other.contains(rule)) {
-                line(&format!(
-                    "~ {name}: the policy {what} the rule {rule}: immutable"
-                ));
+        // A line is a rule, or one thing that the section `validate` says. A set answers in
+        // one step. Thus the time does not grow with the square of the number of lines.
+        let was: HashSet<&String> = sealed_rules.lines.iter().collect();
+        let is: HashSet<&String> = rules.lines.iter().collect();
+        // A line that goes away is the most important change: it comes first.
+        for (what, from, other) in [("removes", &sealed_rules, &is), ("adds", rules, &was)] {
+            for item in from.lines.iter().filter(|item| !other.contains(item)) {
+                line(&format!("~ {name}: the policy {what} {item}"));
             }
         }
     }
@@ -317,10 +315,10 @@ fn show_differences(
         // file is on the disk: zerotrust does not examine that here.
         match sign {
             '~' => line(&format!("~ {path}: {detail}")),
-            '-' if !policy::protects(rules, path) => {
+            '-' if !policy::protects(&rules.paths, path) => {
                 line(&format!("- {path}: no rule protects it now"))
             }
-            '+' if !policy::protects(&sealed_rules, path) => {
+            '+' if !policy::protects(&sealed_rules.paths, path) => {
                 line(&format!("+ {path}: a new rule protects it"))
             }
             _ => line(&format!("{sign} {path}")),
@@ -449,7 +447,7 @@ fn verify(
     if let Some(what) = difference {
         line(&format!("FAIL {name}: {what}"));
     }
-    let now = manifest::build(&rules, false)?;
+    let now = manifest::build(&rules.paths, false)?;
     for (path, sign, detail) in manifest::differences(&manifest, &now)? {
         let what = match sign {
             '+' => "new file".to_string(),
