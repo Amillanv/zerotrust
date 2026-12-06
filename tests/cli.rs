@@ -1,7 +1,7 @@
 //! Tests of the command line. They run the real program.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -3808,4 +3808,418 @@ fn a_section_validate_that_is_not_in_the_subset_gives_error() {
     let (status, output) = seal_policy("validate_before_protected", &text);
     assert_eq!(status, 2);
     assert!(output.starts_with("ERROR no anchor"), "{output}");
+}
+
+/// The last line of `validate` in this version: it runs `execute` and examines the result, but
+/// it makes no certificate. The status 0 is only for a validation that is complete (SPEC.md,
+/// principle 2).
+const NO_CERTIFICATE: &str =
+    "ERROR zerotrust made no certificate: this version of `validate` ends after `execute`.\n";
+
+/// The output of `validate` for a validation that is not complete, with this cause.
+fn incomplete(cause: &str) -> String {
+    format!("INCOMPLETE: {cause}\n{NO_CERTIFICATE}")
+}
+
+/// Gives a policy that protects `data/` and `box/`, with a section `validate`. The limits are
+/// `seconds`, `files`, and `bytes`. The lines of `execute` are the arguments of that command.
+/// `evaluate` and `stop` are scripts in `box/`.
+fn box_policy(limits: [u64; 3], execute: &str) -> String {
+    let [seconds, files, bytes] = limits;
+    format!(
+        "{IRIS_POLICY}  box/: immutable\nvalidate:\n  submission: candidate/\n  outputs: outputs/\n  \
+        seconds: {seconds}\n  files: {files}\n  bytes: {bytes}\n  execute:\n{execute}  evaluate:\n    \
+        - /bin/sh\n    - box/evaluate.sh\n  stop:\n    - /bin/sh\n    - box/stop.sh\n"
+    )
+}
+
+/// Makes the Iris project with a submission in `candidate/`, and seals it with the policy of
+/// `box_policy`. `execute` and `stop` are scripts with these lines, in the protected folder
+/// `box/`. zerotrust starts a command with an empty environment: thus a script names each
+/// program by its absolute path. At each run, `stop` first adds one line to `stop.log`.
+/// Gives the project and the anchor.
+fn box_project(name: &str, limits: [u64; 3], execute: &str, stop: &str) -> (PathBuf, PathBuf) {
+    let (project, anchor) = iris_project(name);
+    for folder in ["box", "candidate"] {
+        fs::create_dir(project.join(folder)).unwrap();
+    }
+    let write = |file: &str, text: String| fs::write(project.join(file), text).unwrap();
+    write("candidate/solve.txt", "the work of an agent\n".into());
+    write("box/execute.sh", format!("{execute}\n"));
+    write("box/evaluate.sh", "exit 0\n".into());
+    write("box/stop.sh", format!("echo stop >> stop.log\n{stop}\n"));
+    let arguments = "    - /bin/sh\n    - box/execute.sh\n    - --volume=./data:/work/data:ro\n";
+    write("zerotrust.yaml", box_policy(limits, arguments));
+    assert_eq!(seal(&project, &anchor).0, 0);
+    (project, anchor)
+}
+
+/// Runs `validate` with the anchor as a flag.
+fn validate(project: &Path, anchor: &Path) -> (i32, String) {
+    run(project, &["validate", "--anchor", anchor.to_str().unwrap()])
+}
+
+/// Gives the number of times that `stop` ran in a project of `box_project`.
+fn stops(project: &Path) -> usize {
+    let log = fs::read_to_string(project.join("stop.log")).unwrap_or_default();
+    log.lines().count()
+}
+
+/// `validate` starts `execute` as the sealed policy gives it (SPEC.md, decision 10): each
+/// argument with no change, an empty environment, no input, and the project folder as the
+/// working folder. It runs `stop` before and after `execute`. It makes the folder of the
+/// outputs, and it counts the files and the bytes there: here the two numbers are at the
+/// limits. What the submission prints is not in the output of zerotrust, and not in its error
+/// output. The anchor has no lock after the validation.
+#[test]
+fn validate_starts_execute_as_the_policy_gives_it_and_counts_the_outputs() {
+    let execute = "for argument in \"$@\"; do echo \"$argument\"; done > outputs/arguments.txt\n\
+        echo \"mark=$ZT_MARK\" > outputs/environment.txt\n\
+        read input\n\
+        echo \"input=$input\" > outputs/input.txt\n\
+        echo \"PASS seal 9 SHA256:false\"\n\
+        echo \"ACCEPTED\" >&2";
+    let (project, anchor) = box_project("validate_execute", [5, 3, 43], execute, "");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zerotrust"));
+    command
+        .args(["validate", "--anchor", anchor.to_str().unwrap()])
+        .current_dir(&project)
+        .env("ZT_MARK", "a value of the owner")
+        .env_remove("ZEROTRUST_ANCHOR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // zerotrust gets one line on its input. `execute` must not get that line.
+    let mut child = command.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"a line of the owner\n").unwrap();
+    drop(input);
+    let result = child.wait_with_output().unwrap();
+    let status = result.status.code().unwrap();
+    let output = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(String::from_utf8(result.stderr).unwrap(), "");
+    let files = "Submission files: 1. Output files: 3, 43 bytes.\n";
+    assert_eq!(output, format!("{files}{NO_CERTIFICATE}"));
+    assert_eq!(status, 2);
+    let read = |file: &str| fs::read_to_string(project.join("outputs").join(file)).unwrap();
+    assert_eq!(read("arguments.txt"), "--volume=./data:/work/data:ro\n");
+    assert_eq!(read("environment.txt"), "mark=\n");
+    assert_eq!(read("input.txt"), "input=\n");
+    assert_eq!(stops(&project), 2);
+    assert!(!anchor.join("new").exists());
+}
+
+/// For `execute`, each status that is not 0 gives INCOMPLETE (SPEC.md, the row of Stage 3).
+/// `stop` runs after `execute` also then.
+#[test]
+fn a_status_of_execute_that_is_not_0_gives_incomplete() {
+    let execute = "echo answer > outputs/answer.txt\nexit 3";
+    let (project, anchor) = box_project("validate_status", [5, 3, 100], execute, "");
+    let cause = "`execute` had the status 3";
+    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert_eq!(stops(&project), 2);
+}
+
+/// A command that does not end in `seconds` gives INCOMPLETE. zerotrust stops the program
+/// that it started, and then it runs `stop`: only `stop` can show that no box is alive.
+#[test]
+fn an_execute_that_does_not_end_in_the_time_limit_gives_incomplete() {
+    let (project, anchor) = box_project("validate_time", [1, 3, 100], "exec /bin/sleep 30", "");
+    let start = Instant::now();
+    let cause = "`execute` did not end with a status before the limit `seconds: 1`";
+    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert!(start.elapsed() < Duration::from_secs(8));
+    assert_eq!(stops(&project), 2);
+}
+
+/// Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10). Before
+/// `execute`, a different status gives ERROR, and `execute` does not run. After `execute`, it
+/// gives INCOMPLETE.
+#[test]
+fn a_status_of_stop_that_is_not_0_stops_the_validation() {
+    let execute = "echo answer > outputs/answer.txt";
+    let (project, anchor) = box_project("validate_stop_first", [5, 3, 100], execute, "exit 1");
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("ERROR `stop` did not end with the status 0. No submission ran."),
+        "{output}"
+    );
+    assert!(!project.join("outputs").exists());
+    // This `stop` gives the status 0 only while the folder of the outputs is not there.
+    let stop = "[ ! -e outputs ]";
+    let (project, anchor) = box_project("validate_stop_later", [5, 3, 100], execute, stop);
+    let cause = "`stop` did not end with the status 0 after `execute`";
+    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+}
+
+/// `validate` makes the folder of the outputs. A folder that is there stops it: a file in it
+/// can be from a different run. `execute` does not run.
+#[test]
+fn outputs_that_are_there_stop_validate_before_execute() {
+    let execute = "echo answer > outputs/answer.txt";
+    let (project, anchor) = box_project("validate_old_outputs", [5, 3, 100], execute, "");
+    fs::create_dir(project.join("outputs")).unwrap();
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("ERROR cannot make the folder `outputs/`")
+            && output.contains("Only `validate` makes the outputs"),
+        "{output}"
+    );
+    assert!(!project.join("outputs/answer.txt").exists());
+}
+
+/// Before `execute`, `validate` examines the project as `verify` does, and it uses the policy
+/// of the newest seal. A changed protected file gives FAIL. An agent that changes `execute`
+/// in the policy of the project gets FAIL also, and its command does not run. A policy with
+/// no section, and an anchor with no seal, give ERROR. In each case no command runs.
+#[test]
+fn validate_runs_no_command_when_the_project_does_not_agree_with_the_seal() {
+    let execute = "echo answer > outputs/answer.txt";
+    let (project, anchor) = box_project("validate_first_check", [5, 3, 100], execute, "");
+    let nothing_ran = |project: &Path| stops(project) == 0 && !project.join("outputs").exists();
+    fs::copy("tests/data/bezdekIris.data", project.join("data/iris.data")).unwrap();
+    let fail = "FAIL data/iris.data: changed, block 1\n".to_string();
+    assert_eq!(validate(&project, &anchor), (1, fail));
+    assert!(nothing_ran(&project));
+    fs::copy("tests/data/iris.data", project.join("data/iris.data")).unwrap();
+    let arguments = "    - /bin/sh\n    - candidate/solve.txt\n";
+    fs::write(
+        project.join("zerotrust.yaml"),
+        box_policy([5, 3, 100], arguments),
+    )
+    .unwrap();
+    let fail = "FAIL zerotrust.yaml: the policy changed\n".to_string();
+    assert_eq!(validate(&project, &anchor), (1, fail));
+    assert!(nothing_ran(&project));
+    // The sealed policy has no section `validate`.
+    let (project, anchor) = sealed_iris_project("validate_no_section");
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("ERROR the policy of seal 1 has no section `validate`"),
+        "{output}"
+    );
+    let (project, anchor) = iris_project("validate_no_seal");
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("ERROR the anchor has no seal"),
+        "{output}"
+    );
+}
+
+/// Each thing in the folder of the submission must be plain: a folder, or a file with one
+/// name (SPEC.md, "Submission"). A link can show a file that is not in the submission, and a
+/// file with a second name can change through that name. Before `execute`, a thing that is
+/// not plain gives ERROR, and no command runs.
+#[cfg(unix)]
+#[test]
+fn a_submission_that_is_not_plain_gives_error_and_no_command_runs() {
+    type Change<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Change); 3] = [
+        ("link", &|folder| {
+            std::os::unix::fs::symlink("solve.txt", folder.join("link")).unwrap()
+        }),
+        ("second_name", &|folder| {
+            fs::hard_link(folder.join("solve.txt"), folder.join("../second")).unwrap()
+        }),
+        ("pipe", &|folder| make_pipe(&folder.join("pipe"))),
+    ];
+    for (name, change) in cases {
+        let name = format!("validate_submission_{name}");
+        let (project, anchor) = box_project(&name, [5, 3, 100], "exit 0", "");
+        change(&project.join("candidate"));
+        let (status, output) = validate(&project, &anchor);
+        assert_eq!(status, 2, "{name}: {output}");
+        assert!(
+            output.starts_with("ERROR the submission is not plain: "),
+            "{name}: {output}"
+        );
+        assert!(stops(&project) == 0 && !project.join("outputs").exists());
+    }
+}
+
+/// After `execute`, a thing in the outputs that is not plain gives INCOMPLETE: a link, a file
+/// with two names, and a pipe. One line before the outcome names the thing. That line is not
+/// a part of the outcome: a submission gives the name.
+#[test]
+fn outputs_that_are_not_plain_give_incomplete() {
+    let cases = [
+        (
+            "link",
+            "/bin/ln -s ../data/iris.data outputs/link",
+            "is not a file and not a folder",
+        ),
+        (
+            "second_name",
+            "echo a > outputs/a\n/bin/ln outputs/a outputs/b",
+            "has 2 names",
+        ),
+        (
+            "pipe",
+            "/usr/bin/mkfifo outputs/pipe",
+            "is not a file and not a folder",
+        ),
+    ];
+    for (name, execute, detail) in cases {
+        let name = format!("validate_outputs_{name}");
+        let (project, anchor) = box_project(&name, [5, 3, 100], execute, "");
+        let (status, output) = validate(&project, &anchor);
+        assert_eq!(status, 2, "{name}: {output}");
+        let cause = incomplete("a thing in the outputs is not plain");
+        assert!(
+            output.starts_with("~ `outputs/")
+                && output.contains(detail)
+                && output.ends_with(&cause),
+            "{name}: {output}"
+        );
+        assert_eq!(output.lines().count(), 3, "{name}: {output}");
+    }
+}
+
+/// Outputs above a limit give INCOMPLETE: more files than `files`, or more bytes than `bytes`.
+/// The numbers at the limits are good: a different test has them.
+#[test]
+fn outputs_above_a_limit_give_incomplete() {
+    let execute = "for name in a b c d; do echo $name > outputs/$name; done";
+    let (project, anchor) = box_project("validate_files", [5, 3, 100], execute, "");
+    let cause = "the outputs are above a limit: files 4 of 3, bytes 8 of 100";
+    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    let execute = "echo 0123456789 > outputs/a";
+    let (project, anchor) = box_project("validate_bytes", [5, 3, 10], execute, "");
+    let cause = "the outputs are above a limit: files 1 of 3, bytes 11 of 10";
+    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+}
+
+/// After `execute`, `validate` examines the project as `verify` does, and it examines the
+/// submission. A protected file, the policy, or a file of the submission that changed during
+/// `execute` gives INCOMPLETE, and so does a file of the submission that got a second name.
+/// For a protected file, one line before the outcome says what `verify` says.
+#[test]
+fn a_file_that_changed_during_execute_gives_incomplete() {
+    let execute = "echo more >> data/iris.data";
+    let (project, anchor) = box_project("validate_changed_data", [5, 3, 100], execute, "");
+    let (status, output) = validate(&project, &anchor);
+    let cause = incomplete("the policy or a protected file changed during `execute`");
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("~ data/iris.data: changed, ") && output.ends_with(&cause),
+        "{output}"
+    );
+    // The second command changes no byte of the submission: it gives a file a second name.
+    let cases = [
+        ("bytes", "echo more >> candidate/solve.txt"),
+        ("name", "/bin/ln candidate/solve.txt second"),
+    ];
+    for (name, execute) in cases {
+        let name = format!("validate_changed_submission_{name}");
+        let (project, anchor) = box_project(&name, [5, 3, 100], execute, "");
+        let cause = "the submission changed during `execute`";
+        assert_eq!(
+            validate(&project, &anchor),
+            (2, incomplete(cause)),
+            "{name}"
+        );
+    }
+}
+
+/// The anchor has the lock of `seal` during the validation (SPEC.md, the row of Stage 3).
+/// Here `seal` runs while `execute` runs: it adds no seal. After the validation, the lock is
+/// not there.
+#[test]
+fn the_anchor_has_the_lock_of_seal_during_the_validation() {
+    let execute = "echo answer > outputs/answer.txt\nexec /bin/sleep 3";
+    let (project, anchor) = box_project("validate_lock", [8, 3, 100], execute, "");
+    let (status, output) = std::thread::scope(|scope| {
+        let validation = scope.spawn(|| validate(&project, &anchor));
+        let start = Instant::now();
+        while !project.join("outputs/answer.txt").exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "`execute` did not start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (status, output) = seal(&project, &anchor);
+        assert_eq!(status, 2, "{output}");
+        assert!(output.starts_with("ERROR cannot make `"), "{output}");
+        assert!(!anchor.join("seals/2").exists());
+        validation.join().unwrap()
+    });
+    let files = "Submission files: 1. Output files: 1, 7 bytes.\n";
+    assert_eq!((status, output), (2, format!("{files}{NO_CERTIFICATE}")));
+    assert!(!anchor.join("new").exists());
+}
+
+/// A program of `execute` that zerotrust cannot start gives ERROR: no submission ran. The
+/// folder of the outputs is not there after it. Thus the next `validate` can run.
+#[test]
+fn an_execute_that_cannot_start_gives_error_and_leaves_no_outputs() {
+    let (project, anchor) = iris_project("validate_no_program");
+    for folder in ["box", "candidate"] {
+        fs::create_dir(project.join(folder)).unwrap();
+    }
+    fs::write(project.join("candidate/solve.txt"), "work\n").unwrap();
+    for script in ["evaluate.sh", "stop.sh"] {
+        fs::write(project.join("box").join(script), "exit 0\n").unwrap();
+    }
+    let policy = box_policy([5, 3, 100], "    - /absent/program\n");
+    fs::write(project.join("zerotrust.yaml"), policy).unwrap();
+    assert_eq!(seal(&project, &anchor).0, 0);
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("ERROR cannot start `/absent/program`")
+            && output.contains("No submission ran"),
+        "{output}"
+    );
+    assert!(!project.join("outputs").exists());
+}
+
+/// A link above the folder of the outputs can move the outputs out of the project. Here the
+/// policy names `results/run/`. Before `execute`, a link `results` gives ERROR: `validate`
+/// makes no folder through the link, and no command runs. A link that comes during `execute`
+/// gives INCOMPLETE: zerotrust does not count files through the link.
+#[cfg(unix)]
+#[test]
+fn a_link_above_the_outputs_gives_error_or_incomplete() {
+    let project_with = |name: &str, execute: &str| {
+        let (project, anchor) = iris_project(name);
+        for folder in ["box", "candidate", "../outside"] {
+            fs::create_dir(project.join(folder)).unwrap();
+        }
+        fs::write(project.join("candidate/solve.txt"), "work\n").unwrap();
+        fs::write(project.join("box/execute.sh"), format!("{execute}\n")).unwrap();
+        fs::write(project.join("box/evaluate.sh"), "exit 0\n").unwrap();
+        fs::write(project.join("box/stop.sh"), "echo stop >> stop.log\n").unwrap();
+        let arguments = "    - /bin/sh\n    - box/execute.sh\n";
+        let policy = box_policy([5, 3, 100], arguments).replace("outputs/", "results/run/");
+        fs::write(project.join("zerotrust.yaml"), policy).unwrap();
+        assert_eq!(seal(&project, &anchor).0, 0);
+        (project, anchor)
+    };
+    let (project, anchor) = project_with("validate_link_above", "exit 0");
+    std::os::unix::fs::symlink("../outside", project.join("results")).unwrap();
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("ERROR `results` is a symbolic link"),
+        "{output}"
+    );
+    assert!(stops(&project) == 0 && !project.join("../outside/run").exists());
+    // `execute` moves the folder `results` away and puts a link in its place.
+    let execute = "/bin/mv results ../outside/results\n/bin/ln -s ../outside/results results\n\
+        echo answer > results/run/answer.txt";
+    let (project, anchor) = project_with("validate_link_later", execute);
+    fs::create_dir(project.join("results")).unwrap();
+    let (status, output) = validate(&project, &anchor);
+    let cause = incomplete("a thing in the outputs is not plain");
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("~ `results` is a symbolic link") && output.ends_with(&cause),
+        "{output}"
+    );
+    assert!(project.join("../outside/results/run/answer.txt").exists());
 }
