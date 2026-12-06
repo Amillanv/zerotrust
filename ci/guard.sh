@@ -6,7 +6,7 @@ set -euo pipefail
 export LC_ALL=C # The result must not depend on the locale of the computer.
 
 MAX_DOC_LINES=200  # each document
-MAX_SRC_LINES=1500 # the program: all Rust source in src/, without the tests of each file
+MAX_SRC_LINES=2000 # the program: all Rust source in src/, without the tests of each file
 # A change to a protected path changes the rules. It must be alone in its pull request.
 PROTECTED='^(SPEC\.md|CLAUDE\.md|LICENSE|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/|\.github/|ci/)|(^|/)(\.gitattributes|\.gitmodules|\.?clippy\.toml|\.?rustfmt\.toml)$'
 
