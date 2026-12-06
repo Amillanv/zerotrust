@@ -120,9 +120,14 @@ pub fn above(path: &str) -> Result<(), String> {
 /// Examines that each thing in a folder is plain (SPEC.md, "Submission"): a folder, or a file
 /// with one name, on the file system with this number. A file with a second name can change
 /// through that name, and a different file system can be a place that a box made. Gives the
-/// number of the files and the number of their bytes, or says which thing is not plain.
-pub fn plain(folder: &str, device: u64) -> Result<(u64, u64), String> {
+/// number of the files and the number of their bytes, or says which thing is not plain. The
+/// number of the bytes has 128 bits: a file with no data on the disk can say that it has 2^54
+/// bytes or more, and the sum must not go back to zero.
+pub fn plain(folder: &str, device: u64) -> Result<(u64, u128), String> {
     above(folder)?;
+    if is_folder(Path::new(folder))? != Some(true) {
+        return Err(format!("`{folder}` is not a folder"));
+    }
     let (mut files, mut bytes, mut paths) = (0, 0, vec![PathBuf::from(folder)]);
     while let Some(path) = paths.pop() {
         let name = path.display();
@@ -140,7 +145,7 @@ pub fn plain(folder: &str, device: u64) -> Result<(u64, u64), String> {
         } else if data.nlink() != 1 {
             return Err(format!("`{name}` has {} names", data.nlink()));
         } else {
-            (files, bytes) = (files + 1, bytes + data.len());
+            (files, bytes) = (files + 1, bytes + u128::from(data.len()));
         }
     }
     Ok((files, bytes))
@@ -354,12 +359,50 @@ mod tests {
             folder.to_str().unwrap(),
             fs::metadata(&folder).unwrap().dev(),
         );
-        assert_eq!(plain(name, device), Ok((1, 4)));
-        let refused = plain(name, device + 1).unwrap_err();
+        let (good, refused) = (plain(name, device), plain(name, device + 1));
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(good, Ok((1, 4)));
+        let refused = refused.unwrap_err();
         assert!(
             refused.ends_with("is on a different file system"),
             "{refused}"
         );
+    }
+
+    /// The sizes of files can have a sum above 2^64: a file with no data on the disk can say
+    /// that it has 2^54 bytes or more. The sum of `plain` does not go back to zero. The test
+    /// makes such files in a place that takes them: the shared memory folder of Linux, or
+    /// the folder for temporary files. A file system that takes no file of 2^54 bytes fails
+    /// the test: it does not pass with no check.
+    #[test]
+    fn plain_gives_a_sum_of_sizes_that_is_above_2_to_the_power_64() {
+        let shared = std::path::Path::new("/dev/shm");
+        let root = if shared.is_dir() {
+            shared.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let folder = fs::canonicalize(root).unwrap();
+        let folder = folder.join(format!("zerotrust_sum_{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let file = |number: u64| fs::File::create(folder.join(number.to_string())).unwrap();
+        // The largest of the two sizes that the file system takes for one file.
+        let size = [1u64 << 62, 1 << 54]
+            .into_iter()
+            .find(|size| file(0).set_len(*size).is_ok());
+        let size = size.expect("the file system takes no file of 2^54 bytes");
+        let count = (1u128 << 64) / u128::from(size) + 1;
+        for number in 0..count as u64 {
+            file(number).set_len(size).unwrap();
+        }
+        let sum = count * u128::from(size);
+        assert!(sum > u128::from(u64::MAX));
+        let (name, device) = (
+            folder.to_str().unwrap(),
+            fs::metadata(&folder).unwrap().dev(),
+        );
+        let found = plain(name, device);
         fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(found, Ok((count as u64, sum)));
     }
 }

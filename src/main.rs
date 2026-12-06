@@ -498,17 +498,17 @@ fn run(command: &[String], seconds: u64) -> Result<Option<i32>, String> {
         .map_err(|e| format!("cannot start `{program}`: {e}."))?;
     let start = Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.code()),
-            Ok(None) if start.elapsed() < Duration::from_secs(seconds) => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(None);
-            }
+        let ended = child.try_wait();
+        // The limit comes first: zerotrust counts only an end that it saw in the limit.
+        if start.elapsed() >= Duration::from_secs(seconds) || ended.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
         }
+        if let Ok(Some(status)) = ended {
+            return Ok(status.code());
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -516,21 +516,22 @@ fn run(command: &[String], seconds: u64) -> Result<Option<i32>, String> {
 /// row of Stage 3). This version ends after `execute`, and it makes no certificate.
 fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
     let anchor = anchor::find(flag)?;
-    let number = anchor::newest(&anchor)?;
-    if number == 0 {
-        return Err("the anchor has no seal. Run `zerotrust seal` first.".into());
-    }
-    let key = anchor_key(&anchor)?;
-    // The work folder is the lock of `seal`. Thus no new seal comes during a validation.
+    // The work folder is the lock of `seal`, and it comes first. Thus the newest seal that
+    // this validation reads stays the newest seal to its end.
     let new = anchor::begin(&anchor)?;
-    let result = judge(&anchor, number, &key);
+    let result = judge(&anchor);
     let _ = fs::remove_dir_all(&new);
     result
 }
 
 /// Does the work of `validate` while the anchor has the lock.
-fn judge(anchor: &Path, number: u64, key: &[u8]) -> Result<ExitCode, String> {
-    let Some(sealed) = read_seal(anchor, number, key)? else {
+fn judge(anchor: &Path) -> Result<ExitCode, String> {
+    let number = anchor::newest(anchor)?;
+    if number == 0 {
+        return Err("the anchor has no seal. Run `zerotrust seal` first.".into());
+    }
+    let key = anchor_key(anchor)?;
+    let Some(sealed) = read_seal(anchor, number, &key)? else {
         return bad_signature(number);
     };
     // A problem before `execute` starts gives FAIL or ERROR, and no command of the policy runs.
@@ -554,12 +555,13 @@ fn judge(anchor: &Path, number: u64, key: &[u8]) -> Result<ExitCode, String> {
         format!("the submission is not plain: {what}. Each thing in the folder of the submission must be a folder, or a file with one name.")
     })?;
     let work = manifest::build(submission, true)?;
-    let made = outputs.trim_end_matches('/');
-    manifest::above(made)?;
     // Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10).
     if run(&stop, seconds)? != Some(0) {
         return Err("`stop` did not end with the status 0. No submission ran. Examine the command `stop` of the policy.".into());
     }
+    // This comes after `stop`: a box that is alive can put a link above the outputs.
+    let made = outputs.trim_end_matches('/');
+    manifest::above(made)?;
     fs::create_dir(made).map_err(|e| {
         format!("cannot make the folder `{outputs}`: {e}. Only `validate` makes the outputs: move an old folder away.")
     })?;
@@ -569,9 +571,27 @@ fn judge(anchor: &Path, number: u64, key: &[u8]) -> Result<ExitCode, String> {
     })?;
     // After `execute` started, each problem is a cause of INCOMPLETE, and not an ERROR. A cause
     // has no text from a file: a submission can give a file its name.
-    let checked: Result<(u64, u64), String> = 'checks: {
+    let checked: Result<(u64, u128), String> = 'checks: {
         if run(&stop, seconds).unwrap_or(None) != Some(0) {
             break 'checks Err("`stop` did not end with the status 0 after `execute`".into());
+        }
+        // zerotrust examines the project for each status of `execute`. A comparison that
+        // did not end is not a difference: the cause says which of the two it is.
+        match compare(number, &sealed, "~") {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                break 'checks Err("the policy or a protected file changed during `execute`".into());
+            }
+            Err(what) => {
+                line(&format!("~ {what}"));
+                break 'checks Err(
+                    "zerotrust cannot examine the protected files after `execute`".into(),
+                );
+            }
+        }
+        let now = manifest::build(submission, true);
+        if plain(&submission[0]).is_err() || now.ok().as_ref() != Some(&work) {
+            break 'checks Err("the submission changed during `execute`".into());
         }
         match executed {
             Some(0) => {}
@@ -582,19 +602,12 @@ fn judge(anchor: &Path, number: u64, key: &[u8]) -> Result<ExitCode, String> {
                 ));
             }
         }
-        if !compare(number, &sealed, "~").is_ok_and(|rules| rules.is_some()) {
-            break 'checks Err("the policy or a protected file changed during `execute`".into());
-        }
-        let now = manifest::build(submission, true);
-        if plain(&submission[0]).is_err() || now.ok().as_ref() != Some(&work) {
-            break 'checks Err("the submission changed during `execute`".into());
-        }
         match plain(&outputs) {
             Err(what) => {
                 line(&format!("~ {what}"));
                 Err("a thing in the outputs is not plain".into())
             }
-            Ok((n, b)) if n > files || b > bytes => Err(format!(
+            Ok((n, b)) if n > files || b > u128::from(bytes) => Err(format!(
                 "the outputs are above a limit: files {n} of {files}, bytes {b} of {bytes}"
             )),
             Ok(counts) => Ok(counts),

@@ -4042,7 +4042,7 @@ fn a_submission_that_is_not_plain_gives_error_and_no_command_runs() {
 }
 
 /// After `execute`, a thing in the outputs that is not plain gives INCOMPLETE: a link, a file
-/// with two names, and a pipe. One line before the outcome names the thing. That line is not
+/// with two names, a pipe, and a file in the place of the folder. One line before the outcome names the thing. That line is not
 /// a part of the outcome: a submission gives the name.
 #[test]
 fn outputs_that_are_not_plain_give_incomplete() {
@@ -4062,6 +4062,12 @@ fn outputs_that_are_not_plain_give_incomplete() {
             "/usr/bin/mkfifo outputs/pipe",
             "is not a file and not a folder",
         ),
+        // `execute` puts a file in the place of the folder of the outputs.
+        (
+            "no_folder",
+            "/bin/rmdir outputs\necho answer > outputs",
+            "`outputs` is not a folder",
+        ),
     ];
     for (name, execute, detail) in cases {
         let name = format!("validate_outputs_{name}");
@@ -4070,9 +4076,7 @@ fn outputs_that_are_not_plain_give_incomplete() {
         assert_eq!(status, 2, "{name}: {output}");
         let cause = incomplete("a thing in the outputs is not plain");
         assert!(
-            output.starts_with("~ `outputs/")
-                && output.contains(detail)
-                && output.ends_with(&cause),
+            output.starts_with("~ `outputs") && output.contains(detail) && output.ends_with(&cause),
             "{name}: {output}"
         );
         assert_eq!(output.lines().count(), 3, "{name}: {output}");
@@ -4096,16 +4100,29 @@ fn outputs_above_a_limit_give_incomplete() {
 /// After `execute`, `validate` examines the project as `verify` does, and it examines the
 /// submission. A protected file, the policy, or a file of the submission that changed during
 /// `execute` gives INCOMPLETE, and so does a file of the submission that got a second name.
-/// For a protected file, one line before the outcome says what `verify` says.
+/// For a protected file, one line before the outcome says what `verify` says. If zerotrust
+/// cannot read a protected file, the cause says that, and not that a byte changed.
 #[test]
 fn a_file_that_changed_during_execute_gives_incomplete() {
-    let execute = "echo more >> data/iris.data";
+    // The status of `execute` is not 0 here: zerotrust examines the project for each status.
+    let execute = "echo more >> data/iris.data\nexit 3";
     let (project, anchor) = box_project("validate_changed_data", [5, 3, 100], execute, "");
     let (status, output) = validate(&project, &anchor);
     let cause = incomplete("the policy or a protected file changed during `execute`");
     assert_eq!(status, 2);
     assert!(
         output.starts_with("~ data/iris.data: changed, ") && output.ends_with(&cause),
+        "{output}"
+    );
+    // A link in the place of a protected file: zerotrust cannot read the protected files. That
+    // is not a change of a byte, and the cause says so.
+    let execute = "/bin/rm data/iris.data\n/bin/ln -s ../candidate/solve.txt data/iris.data";
+    let (project, anchor) = box_project("validate_no_comparison", [5, 3, 100], execute, "");
+    let (status, output) = validate(&project, &anchor);
+    let cause = incomplete("zerotrust cannot examine the protected files after `execute`");
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with("~ the policy names `data/`: ") && output.ends_with(&cause),
         "{output}"
     );
     // The second command changes no byte of the submission: it gives a file a second name.
@@ -4153,6 +4170,19 @@ fn the_anchor_has_the_lock_of_seal_during_the_validation() {
     assert!(!anchor.join("new").exists());
 }
 
+/// `validate` takes the lock before it reads the number of the newest seal. Thus a seal that
+/// comes before the lock is the seal of the validation. Here the anchor has a lock and no seal:
+/// the line is about the lock, not about the seal.
+#[test]
+fn validate_takes_the_lock_before_it_reads_the_newest_seal() {
+    let (project, anchor) = iris_project("validate_lock_first");
+    fs::create_dir(anchor.join("new")).unwrap();
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 2);
+    assert!(output.starts_with("ERROR cannot make `"), "{output}");
+    assert!(anchor.join("new").exists());
+}
+
 /// A program of `execute` that zerotrust cannot start gives ERROR: no submission ran. The
 /// folder of the outputs is not there after it. Thus the next `validate` can run.
 #[test]
@@ -4179,13 +4209,15 @@ fn an_execute_that_cannot_start_gives_error_and_leaves_no_outputs() {
 }
 
 /// A link above the folder of the outputs can move the outputs out of the project. Here the
-/// policy names `results/run/`. Before `execute`, a link `results` gives ERROR: `validate`
-/// makes no folder through the link, and no command runs. A link that comes during `execute`
-/// gives INCOMPLETE: zerotrust does not count files through the link.
+/// policy names `results/run/`. A link `results` before `execute` gives ERROR: `validate`
+/// makes no folder through the link, and `execute` does not run. zerotrust examines the
+/// folders above the outputs after `stop`: only then no box is alive. Thus a link that comes
+/// while `stop` runs gives ERROR also. A link that comes during `execute` gives INCOMPLETE:
+/// zerotrust does not count files through the link.
 #[cfg(unix)]
 #[test]
 fn a_link_above_the_outputs_gives_error_or_incomplete() {
-    let project_with = |name: &str, execute: &str| {
+    let project_with = |name: &str, execute: &str, stop: &str| {
         let (project, anchor) = iris_project(name);
         for folder in ["box", "candidate", "../outside"] {
             fs::create_dir(project.join(folder)).unwrap();
@@ -4193,26 +4225,37 @@ fn a_link_above_the_outputs_gives_error_or_incomplete() {
         fs::write(project.join("candidate/solve.txt"), "work\n").unwrap();
         fs::write(project.join("box/execute.sh"), format!("{execute}\n")).unwrap();
         fs::write(project.join("box/evaluate.sh"), "exit 0\n").unwrap();
-        fs::write(project.join("box/stop.sh"), "echo stop >> stop.log\n").unwrap();
+        let stop = format!("echo stop >> stop.log\n{stop}\n");
+        fs::write(project.join("box/stop.sh"), stop).unwrap();
         let arguments = "    - /bin/sh\n    - box/execute.sh\n";
         let policy = box_policy([5, 3, 100], arguments).replace("outputs/", "results/run/");
         fs::write(project.join("zerotrust.yaml"), policy).unwrap();
         assert_eq!(seal(&project, &anchor).0, 0);
         (project, anchor)
     };
-    let (project, anchor) = project_with("validate_link_above", "exit 0");
+    let link = |project: &Path| {
+        let (status, output) = validate(project, &project.with_file_name("anchor"));
+        assert_eq!(status, 2);
+        assert!(
+            output.starts_with("ERROR `results` is a symbolic link"),
+            "{output}"
+        );
+        // `stop` ran one time, `execute` did not run, and no folder came through the link.
+        assert_eq!(stops(project), 1);
+        assert!(!project.join("ran.txt").exists() && !project.join("../outside/run").exists());
+    };
+    let (project, _) = project_with("validate_link_above", "echo ran > ran.txt", "");
     std::os::unix::fs::symlink("../outside", project.join("results")).unwrap();
-    let (status, output) = validate(&project, &anchor);
-    assert_eq!(status, 2);
-    assert!(
-        output.starts_with("ERROR `results` is a symbolic link"),
-        "{output}"
-    );
-    assert!(stops(&project) == 0 && !project.join("../outside/run").exists());
+    link(&project);
+    // The link comes while `stop` runs: here `stop` puts it in the place of the folder.
+    let stop = "/bin/rmdir results\n/bin/ln -s ../outside results";
+    let (project, _) = project_with("validate_link_at_stop", "echo ran > ran.txt", stop);
+    fs::create_dir(project.join("results")).unwrap();
+    link(&project);
     // `execute` moves the folder `results` away and puts a link in its place.
     let execute = "/bin/mv results ../outside/results\n/bin/ln -s ../outside/results results\n\
         echo answer > results/run/answer.txt";
-    let (project, anchor) = project_with("validate_link_later", execute);
+    let (project, anchor) = project_with("validate_link_later", execute, "");
     fs::create_dir(project.join("results")).unwrap();
     let (status, output) = validate(&project, &anchor);
     let cause = incomplete("a thing in the outputs is not plain");
