@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// The exit status when zerotrust did not finish its work (SPEC.md, "Verdict": ERROR).
@@ -488,6 +488,8 @@ fn compare(
 /// have a box that lives on: only `stop` can show that no box is alive.
 fn run(command: &[String], seconds: u64) -> Result<Option<i32>, String> {
     let (program, arguments) = command.split_first().ok_or("a command has no program.")?;
+    // The time to start the program is a part of the limit.
+    let start = Instant::now();
     let mut child = Command::new(program)
         .args(arguments)
         .env_clear()
@@ -496,20 +498,21 @@ fn run(command: &[String], seconds: u64) -> Result<Option<i32>, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start `{program}`: {e}."))?;
-    let start = Instant::now();
-    loop {
-        let ended = child.try_wait();
-        // The limit comes first: zerotrust counts only an end that it saw in the limit.
-        if start.elapsed() >= Duration::from_secs(seconds) || ended.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        if let Ok(Some(status)) = ended {
-            return Ok(status.code());
+    let status = loop {
+        // A look that fails is as the end of the limit: zerotrust knows no status.
+        let Ok(ended) = child.try_wait() else {
+            break None;
+        };
+        if let Some(known) = look(ended, start.elapsed(), seconds) {
+            break known;
         }
         std::thread::sleep(Duration::from_millis(10));
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    Ok(status)
 }
 
 /// Judges the submission of the project with the commands of the newest seal (SPEC.md, the
@@ -520,7 +523,13 @@ fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
     // this validation reads stays the newest seal to its end.
     let new = anchor::begin(&anchor)?;
     let result = judge(&anchor);
-    let _ = fs::remove_dir_all(&new);
+    // A lock that stays stops each `seal` and each `validate`: the owner must know it.
+    if let Err(e) = fs::remove_dir_all(&new) {
+        line(&format!(
+            "zerotrust cannot remove the lock `{}`: {e}. Delete that folder before the next `seal` or `validate`.",
+            new.display()
+        ));
+    }
     result
 }
 
@@ -551,20 +560,21 @@ fn judge(anchor: &Path) -> Result<ExitCode, String> {
     let project = fs::metadata(".").map_err(|e| format!("cannot read the project folder: {e}."))?;
     let plain = |folder: &str| manifest::plain(folder.trim_end_matches('/'), project.dev());
     let submission = std::slice::from_ref(&submission);
-    let (count, _) = plain(&submission[0]).map_err(|what| {
-        format!("the submission is not plain: {what}. Each thing in the folder of the submission must be a folder, or a file with one name.")
-    })?;
-    let work = manifest::build(submission, true)?;
     // Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10).
     if run(&stop, seconds)? != Some(0) {
         return Err("`stop` did not end with the status 0. No submission ran. Examine the command `stop` of the policy.".into());
     }
-    // This comes after `stop`: a box that is alive can put a link above the outputs.
-    let made = outputs.trim_end_matches('/');
-    manifest::above(made)?;
-    fs::create_dir(made).map_err(|e| {
-        format!("cannot make the folder `{outputs}`: {e}. Only `validate` makes the outputs: move an old folder away.")
+    // Now no box is alive. A box of an earlier run, or `stop`, can change a file before this
+    // moment. Thus zerotrust examines here what `execute` gets, and makes the outputs here.
+    if compare(number, &sealed, "FAIL")?.is_none() {
+        return Ok(ExitCode::from(FAIL));
+    }
+    let before = plain(&submission[0]).map_err(|what| {
+        format!("the submission is not plain: {what}. Each thing in the folder of the submission must be a folder, or a file with one name.")
     })?;
+    let work = manifest::build(submission, true)?;
+    let made = outputs.trim_end_matches('/');
+    manifest::make(made, project.dev())?;
     let executed = run(&execute, seconds).map_err(|e| {
         let _ = fs::remove_dir(made);
         format!("{e} No submission ran.")
@@ -589,8 +599,10 @@ fn judge(anchor: &Path) -> Result<ExitCode, String> {
                 );
             }
         }
-        let now = manifest::build(submission, true);
-        if plain(&submission[0]).is_err() || now.ok().as_ref() != Some(&work) {
+        // The plain check comes first: zerotrust reads no file that is not plain.
+        let same = plain(&submission[0]).is_ok_and(|now| now == before)
+            && manifest::build(submission, true).is_ok_and(|now| now == work);
+        if !same {
             break 'checks Err("the submission changed during `execute`".into());
         }
         match executed {
@@ -615,9 +627,44 @@ fn judge(anchor: &Path) -> Result<ExitCode, String> {
     };
     match checked {
         Ok((n, b)) => line(&format!(
-            "Submission files: {count}. Output files: {n}, {b} bytes."
+            "Submission files: {}. Output files: {n}, {b} bytes.",
+            before.0
         )),
         Err(cause) => line(&format!("INCOMPLETE: {cause}")),
     }
     Err("zerotrust made no certificate: this version of `validate` ends after `execute`.".into())
+}
+
+/// Says what zerotrust knows after one look at a command: its status if it ended, `Some(None)`
+/// if the limit is over, and `None` if zerotrust must look again. The limit comes first:
+/// zerotrust counts only an end that it saw in the limit.
+fn look(ended: Option<ExitStatus>, elapsed: Duration, seconds: u64) -> Option<Option<i32>> {
+    if elapsed >= Duration::from_secs(seconds) {
+        return Some(None);
+    }
+    ended.map(|status| status.code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::look;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use std::time::Duration;
+
+    /// The limit comes before the status: an end that zerotrust sees at the limit, or after
+    /// it, does not count. A test cannot make a command end at an exact time. Thus this test
+    /// gives `look` the times.
+    #[test]
+    fn an_end_counts_only_if_zerotrust_sees_it_before_the_limit() {
+        let ended = Some(ExitStatus::from_raw(3 << 8));
+        let before = Duration::from_millis(1999);
+        let (at, after) = (Duration::from_secs(2), Duration::from_millis(2001));
+        assert_eq!(look(ended, before, 2), Some(Some(3)));
+        assert_eq!(look(ended, at, 2), Some(None));
+        assert_eq!(look(ended, after, 2), Some(None));
+        // For a command that runs, zerotrust looks again before the limit, and not after it.
+        assert_eq!(look(None, before, 2), None);
+        assert_eq!(look(None, at, 2), Some(None));
+    }
 }
