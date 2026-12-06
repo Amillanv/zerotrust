@@ -3484,6 +3484,24 @@ fn seal_section_with(name: &str, key: &str, lines: &str) -> (i32, String) {
     seal_policy(name, &format!("{IRIS_POLICY}validate:\n{section}"))
 }
 
+/// The owner can protect a file in the folder of the submission, for example the script that
+/// starts the work of the agent. `seal` reads that policy, and one changed byte of the file
+/// gives FAIL. The folder of the outputs is different: a box writes it, and it has no
+/// protected file.
+#[test]
+fn a_protected_file_can_be_in_the_submission() {
+    let (project, anchor) = iris_project("validate_protected_submission");
+    fs::create_dir(project.join("candidate")).unwrap();
+    fs::write(project.join("candidate/run.sh"), "python3 solve.py\n").unwrap();
+    let policy = format!("{IRIS_POLICY}  candidate/run.sh: immutable\n{VALIDATE}");
+    fs::write(project.join("zerotrust.yaml"), policy).unwrap();
+    assert_eq!(seal(&project, &anchor).0, 0);
+    assert_eq!(verify(&project, &anchor).0, 0);
+    fs::write(project.join("candidate/run.sh"), "python3 solve.pz\n").unwrap();
+    let fail = "FAIL candidate/run.sh: changed, block 1\n".to_string();
+    assert_eq!(verify(&project, &anchor), (1, fail));
+}
+
 /// A section `validate` must have each of its eight keys (SPEC.md, the row of Stage 3). A
 /// limit that is absent must not mean "no limit", and a command that is absent must not mean
 /// "no command". `seal` stops with ERROR, and the line names the key.
@@ -3627,9 +3645,9 @@ fn a_section_validate_that_is_not_in_the_subset_gives_error() {
             "inside",
         ),
         (
-            "submission_is_a_protected_folder",
-            "submission",
-            "  submission: data/\n",
+            "outputs_is_a_protected_folder",
+            "outputs",
+            "  outputs: data/\n",
             "two times",
         ),
         (
@@ -3666,6 +3684,38 @@ fn a_section_validate_that_is_not_in_the_subset_gives_error() {
             "program_with_a_relative_path",
             "execute",
             "  execute:\n    - ./run.sh\n",
+            "absolute path",
+        ),
+        // A path that ends with `/` names a folder. A path with `.`, `..`, or `//` is a second
+        // form of a path: the owner signs one form.
+        (
+            "program_is_the_root",
+            "stop",
+            "  stop:\n    - /\n",
+            "absolute path",
+        ),
+        (
+            "program_is_a_folder",
+            "stop",
+            "  stop:\n    - /usr/bin/\n",
+            "absolute path",
+        ),
+        (
+            "program_with_two_dots",
+            "stop",
+            "  stop:\n    - /usr/../bin/true\n",
+            "absolute path",
+        ),
+        (
+            "program_with_one_dot",
+            "stop",
+            "  stop:\n    - /usr/./bin/true\n",
+            "absolute path",
+        ),
+        (
+            "program_with_two_slashes",
+            "stop",
+            "  stop:\n    - /usr//bin/true\n",
             "absolute path",
         ),
     ];
@@ -3719,6 +3769,11 @@ fn a_section_validate_that_is_not_in_the_subset_gives_error() {
         .replace("    - run.sh\n", "  seconds: 20\n    - run.sh\n");
     assert!(moved.contains("    - /bin/sh\n  seconds: 20\n    - run.sh\n"));
     let cases = [
+        (
+            "protected_file_in_the_outputs",
+            format!("{IRIS_POLICY}  outputs/keep.csv: immutable\n{VALIDATE}"),
+            "inside",
+        ),
         (
             "argument_after_the_next_key",
             format!("{IRIS_POLICY}{moved}"),

@@ -1,6 +1,6 @@
 //! The policy: one YAML file that names the protected paths (SPEC.md, "Words").
-//! zerotrust reads a strict subset of YAML. Thus the file has one meaning, and no feature of
-//! YAML can hide a path or change a rule.
+//! zerotrust reads a strict subset of YAML, and each value is text: `007` is not a number.
+//! Thus the file has one meaning, and no feature of YAML can hide a path or change a rule.
 
 /// The name of the policy file. It is in the root of the project.
 pub const FILE: &str = "zerotrust.yaml";
@@ -15,7 +15,7 @@ const COMMANDS: [&str; 3] = ["execute", "evaluate", "stop"];
 /// the file needs no rule for quotes.
 const INDENT: &str = "put no space before a key, two spaces before a path or a line of `validate`, and four spaces before the `-` of an argument.";
 const SECTION: &str = "The keys of `validate` are the folders `submission` and `outputs` (a path that ends with `/`), the limits `seconds`, `files`, and `bytes` (a number from 1), and the commands `execute`, `evaluate`, and `stop` (alone on a line, with each argument on a line below).";
-const ARGUMENT: &str = "write an argument on a line of its own, after four spaces and `- `. The first argument of a command is the absolute path of a program. An argument can have only ASCII letters, digits, and the signs `._-/:=@,`. It does not start with `:`, `=`, `@`, or `,`, it does not end with `:`, and it is not `-`. For a different argument, use a script in a protected folder.";
+const ARGUMENT: &str = "write an argument on a line of its own, after four spaces and `- `. The first argument of a command is the absolute path of a program, with no `.`, `..`, or `//`, and with no `/` at its end. An argument can have only ASCII letters, digits, and the signs `._-/:=@,`. It does not start with `:`, `=`, `@`, or `,`, it does not end with `:`, and it is not `-`. For a different argument, use a script in a protected folder.";
 
 /// What a policy says.
 pub struct Rules {
@@ -50,8 +50,10 @@ pub fn parse(text: &str) -> Result<Rules, String> {
         // An argument is the text after `- `, as it is: no quotes, and no shell (SPEC.md,
         // decision 10).
         if let (Some(at), Some(argument)) = (command, body.strip_prefix("- ")) {
-            let is_program = !commands[at].is_empty() || argument.starts_with('/');
-            if indent != 4 || !is_argument(argument) || !is_program {
+            // The program is a path from `/` in one form: no empty name, no `.`, and no `..`.
+            let plain = |path: &str| !path.split('/').any(|name| matches!(name, "" | "." | ".."));
+            let is_program = argument.strip_prefix('/').is_some_and(plain);
+            if indent != 4 || !is_argument(argument) || (commands[at].is_empty() && !is_program) {
                 return fail(format!("the argument `{argument}`: {ARGUMENT}"));
             }
             commands[at].push(argument);
@@ -139,14 +141,13 @@ pub fn parse(text: &str) -> Result<Rules, String> {
         if let Some(at) = commands.iter().position(Vec::is_empty) {
             return bad(format!("the command `{}` has no argument.", COMMANDS[at]));
         }
-        // An agent writes the submission, and a box writes the outputs. Thus the two folders
-        // have no protected file, and one is not in the other.
-        let mut others = paths.clone();
-        for folder in folders {
-            if let Some(problem) = path_problem(folder, &others, "") {
+        // A box writes the outputs. Thus that folder has no protected file, and the submission
+        // is not in it. The owner can protect a file of the submission.
+        let others = [&paths[..], &[folders[0].to_string()]].concat();
+        for (folder, others) in [(folders[0], &[][..]), (folders[1], &others[..])] {
+            if let Some(problem) = path_problem(folder, others, "") {
                 return bad(format!("the folder `{folder}`: {problem}"));
             }
-            others.push(folder.to_string());
         }
     }
     let rule = |path: &String| format!("the rule {path}: immutable");
