@@ -2,7 +2,7 @@
 
 This file is the law for what zerotrust is. Only the owner changes it. If the code disagrees, the code is wrong.
 
-**Current stage: 2.** Work that is not in the current stage is out of scope.
+**Current stage: 3.** Work that is not in the current stage is out of scope.
 
 ## Purpose
 
@@ -12,7 +12,7 @@ It tells you if protected data changed, what changed, and when.
 Deterministic code gives the verdict. The agent that did the work does not.
 
 An agent can change the research code and try ideas. It must not control the evidence that
-judges its work: the protected files and the receipts.
+judges its work: the protected files and the certificates.
 
 zerotrust examines the work, not the person. An honest user sees one line. It starts with `PASS`.
 
@@ -54,16 +54,18 @@ One word has one meaning.
 |---|---|
 | Owner | The person who has the signing key. |
 | Agent | A program or a person that changes files in a project. zerotrust does not trust an agent. |
-| Policy | One YAML file. It names the protected files and gives each one a rule. |
+| Policy | One YAML file. It names the protected files and gives each one a rule. Its section `validate` says how to judge a submission. |
 | Protected file | A file that the policy names: data, ground truth, evaluation code. |
 | Record | The unit that zerotrust compares: a block of bytes, a line, a row, a cell, a triple. |
 | Reader | A pure function. It gets the bytes of one file and gives the records. |
 | Rule | How the records of a file can change. `immutable`: no change. `append_only`: new records at the end only. |
 | Manifest | The hashes of all records of all protected files. |
 | Seal | The signature of the owner on one policy, one manifest, the number of the seal, and the hash of the seal before it. |
-| Anchor | A place that an agent cannot write. It keeps the public key of the owner and each seal, with the policy and the manifest of that seal. |
+| Anchor | A place that an agent cannot write. It keeps the public key of the owner and each seal, with the policy and the manifest of that seal. It also keeps each certificate. |
 | Verdict | `PASS` (status 0). `FAIL` (status 1): a change that the rules do not permit. `ERROR` (status 2): the check is not complete. |
-| Receipt | The signed record of one run: the command, the code, the data, the results, and the actor. |
+| Submission | The work of an agent that the owner judges: one folder of the project. It runs in a box: a closed place that the commands of the policy make, for example a container. Its outputs are the files that it writes there, in a second folder. In the two folders, each thing must be plain: a folder, or a file with one name, on the file system of the project. |
+| Outcome | The result of one validation. `ACCEPTED` (status 0): the evaluation says that the outputs meet the criteria. `REJECTED` (status 10): it says that they do not. `INCOMPLETE` (status 11): the evaluation gave no judgment. A time limit can give only `INCOMPLETE`. |
+| Certificate | The signature of the owner on the record of one validation. The record has a type, a format version, the number of the certificate, and the number of its seal. It has the manifest of the submission and the outputs, the measurement, and the outcome. It has the hash of the seal or the certificate before it. The measurement is what `evaluate` printed. |
 
 ## Stages
 
@@ -72,9 +74,9 @@ One word has one meaning.
 | 0 | The repository, the rules, the guardrails. | The checks run on each pull request. |
 | 1 | `init`, `seal`, `verify`. The rule `immutable`. The reader for blocks of bytes: it reads all formats. | A change of one bit in a protected file gives `FAIL`. A change of the policy or the manifest with no new seal gives `FAIL`. A seal that is not the newest seal of the anchor gives `FAIL`. |
 | 2 | Stage 1, made stronger. The expected fingerprint and the lowest expected number for `verify`. The differences in the output of `seal`. The blocks in a `FAIL` line. The rules of a changed policy in the output of `seal`. Unicode format characters and line separators as codes. Only `/usr/bin/ssh-keygen`, with an empty environment, and a key with a passphrase. A tag for each release. | The owner can give `verify` the expected fingerprint, as a value or with the key file. A different fingerprint gives `FAIL`. The owner can give `verify` the lowest number that the newest seal can have. A lower number gives `FAIL`. `seal` shows each difference from the newest seal before the owner signs. A `FAIL` line names the blocks that changed. For a changed policy, `seal` shows each rule that the policy adds or removes. Each output line shows these characters as codes: the control characters and the format characters of Unicode (the categories Cc and Cf), U+2028, and U+2029. `seal` and `verify --key` run only `/usr/bin/ssh-keygen`, with an empty environment. `seal` refuses a key that has no passphrase. The README installs zerotrust from a tag. |
-| 3 | `run` and `audit`. | Each result has a receipt in the anchor. `audit` finds a receipt that is absent or changed. `audit` shows what changed between two seals, and which key made each seal. |
+| 3 | `validate`, `verify --certificate`, and `audit`. The certificate. The section `validate` of the policy: the folders `submission` and `outputs`, the limits `seconds`, `files`, and `bytes`, and the commands `execute`, `evaluate`, and `stop`. | `seal` shows each change of the section `validate`. `validate` uses the policy of the newest seal. It examines the project as `verify` does before `execute`, after `execute`, and after `evaluate`. It makes the folder of the outputs, and a folder that is there stops it. It runs `stop` before `execute` and after each command. `execute` runs the submission, and `evaluate` runs the evaluation on the outputs. A problem before `execute` starts gives `FAIL` or `ERROR`, and no certificate. After `execute` starts, the owner gets a certificate to sign for each outcome. The status 0 of `evaluate` gives `ACCEPTED`, and the status 10 gives `REJECTED`. For `execute`, each status that is not 0 gives `INCOMPLETE`. For `evaluate`, each status that is not 0 or 10 gives `INCOMPLETE`. A command that does not end in `seconds` gives `INCOMPLETE`. A status of `stop` that is not 0 gives `INCOMPLETE`. Outputs above a limit, a thing that is not plain, and a file that changed during a command give `INCOMPLETE` also. What a submission prints changes no line of zerotrust and no certificate. The certificate is complete before the passphrase, and zerotrust reads no file of the project after it. The anchor has the lock of `seal` during the complete validation. `verify --certificate <number>` first does what `verify` does. Then it gives the outcome of that certificate if the certificate names the newest seal, and the certificate, the submission, and the outputs agree. A changed byte in one of them gives `FAIL`. A certificate of an older seal gives `FAIL` also. It runs no command of the policy. `audit` examines each seal and each certificate of the anchor, and shows one line for each. The line of a certificate shows its outcome. `audit` finds one that is absent or changed. It shows the fingerprint of the key that made each one. The version 0.1.0-alpha.1 gives `ERROR` for an anchor whose newest number is a certificate. |
 | 4 | The rule `append_only`. The reader for lines (text, CSV). | The verdict names each record that changed. |
-| 5 | `reproduce`. | A second run of a receipt gives the same results, or zerotrust shows the difference. |
+| 5 | `reproduce`. | A second validation of the submission of a certificate gives the same outputs, the same measurement, and the same outcome, or zerotrust shows the difference. |
 | 6 and up | One reader in each stage: XLSX, NPZ, OWL, images, and others. A real data set selects the next reader. | The reader is a pure function. It has tests with real files. |
 
 We build one stage at a time. The owner starts each stage. Each stage must obey the principles.
@@ -94,10 +96,11 @@ zerotrust assumes:
 - The zerotrust program that gives a verdict is the real program. The owner or CI runs it. An agent does not report the verdict.
 
 zerotrust cannot:
-- Tell you if data was correct before the first seal. It shows a change. It does not show the truth.
-- Name the actor of a change that did not go through `zerotrust run`. It shows between which two seals the change occurred.
-- Find an old copy of the anchor. A copy with fewer seals gives `PASS` for the old data. The `PASS` line shows the number of the seal.
-- Find a change that an agent makes and takes back while `verify` runs. `verify` compares the bytes that it reads, one file after the other. It does not show that all files agreed with the seal at the same moment.
+- Tell you if data was correct before the first seal. It shows a change. It does not show the truth. A certificate shows what the evaluation of the owner measured. It does not show that a method is good.
+- Name the actor of a change. It shows between which two seals the change occurred. A certificate has no actor: zerotrust cannot see which agent made a submission.
+- Find an old copy of the anchor. A copy with fewer seals gives `PASS` for the old data. The `PASS` line shows the number of the seal. `audit` does not find that the newest seals or certificates are absent. A number shows the order, not the time.
+- Find a change that an agent makes and takes back while `verify` runs. `verify` compares the bytes that it reads, one file after the other. It does not show that all files agreed with the seal at the same moment. `validate` has this limit between its checks. Thus the box must give the submission each file as read-only, but not the outputs, and no other program must write in the project.
+- Examine a box or an evaluation. A seal has the arguments of a box. It does not have its program, its service, its settings, its image, or what it mounts. An evaluation that runs the outputs, or loads objects from them that run code, gives control to the submission. Thus `evaluate` must get the outputs as read-only data, and must not get the submission. zerotrust counts the outputs after `execute`: it does not stop a submission that fills the disk. On Linux, it does not find a bind mount of the same file system.
 - Find a change of the permissions or of the times of a file. It compares the path and the bytes.
 - Find that an empty protected folder was deleted. The manifest has files only.
 - Stop a change. It finds the change. File permissions and containers stop changes.
@@ -141,11 +144,10 @@ On GitHub today:
 - The anchor must be in a place where an agent cannot push, for example a second repository. An agent in the terminal of the owner can use the credentials of the owner.
 - One way to have the real program: the workflow gets zerotrust from a commit that the owner approved, not from the pull request.
 - The workflow gives `verify` the flag `--fingerprint` with the fingerprint of the owner. zerotrust does not examine if the number of the newest seal went down: the workflow must compare the number in the `PASS` line.
-- `audit` is Stage 3. It is not built.
 
 ## Not goals
 
-- No sandbox of its own, no storage of data versions, no experiment dashboard, no user interface, no server.
+- No sandbox of its own: the commands of the policy make each box. No storage of data versions, no experiment dashboard, no user interface, no server.
 - No model and no network in a verdict.
 - No opinion on the quality of data or of a method. zerotrust proves which data and which code gave a result.
 - No review process. The Git host does that.
@@ -190,3 +192,9 @@ The owner made these decisions:
    `verify --key` does not refuse such a key: it makes no seal. The passphrase is the approval
    of the owner. zerotrust asks no question of its own before a seal: an agent can answer a
    question.
+10. A command of the section `validate` is a list of arguments, and the first one is the absolute
+    path of a program. zerotrust starts the list as it is: no shell, no change of an argument, an
+    empty environment, no input, and the project folder as the working folder. Only the status 0
+    of `stop` shows that no box is alive. The owner signs a certificate as a seal, and it gets
+    the next number of the anchor. For decision 4, it is "the seal before it", and it is not "the
+    newest seal": `verify` and `seal` examine a newest certificate, and use the seal that it names.
