@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, mpsc};
 
 /// The number of bytes in one block. The manifest states it. Thus a program with a different
@@ -132,7 +132,7 @@ pub fn make(folder: &str, device: u64) -> Result<(), String> {
     fs::create_dir(folder).map_err(|e| {
         format!("cannot make the folder `{folder}/`: {e}. Only `validate` makes the outputs: move an old folder away.")
     })?;
-    plain(folder, device).map(|_| ()).inspect_err(|_| {
+    plain(folder, device, (0, 0)).map(|_| ()).inspect_err(|_| {
         let _ = fs::remove_dir(folder);
     })
 }
@@ -141,29 +141,45 @@ pub fn make(folder: &str, device: u64) -> Result<(), String> {
 /// with one name, on the file system with this number. A file with a second name can change
 /// through that name, and a different file system can be a place that a box made. Gives the
 /// number of the files and the number of their bytes, or says which thing is not plain.
-pub fn plain(folder: &str, device: u64) -> Result<(u64, u128), String> {
+/// `most` has the highest number of files and of bytes: the count stops at the first file
+/// above one of them. Thus a submission cannot make the count long with very many files.
+pub fn plain(folder: &str, device: u64, most: (u64, u64)) -> Result<(u64, u128), String> {
     above(folder)?;
-    if is_folder(Path::new(folder))? != Some(true) {
-        return Err(format!("`{folder}` is not a folder"));
-    }
-    let (mut files, mut bytes, mut paths) = (0, 0, vec![PathBuf::from(folder)]);
-    while let Some(path) = paths.pop() {
-        let name = path.display();
-        let read = |e: std::io::Error| format!("cannot read `{name}`: {e}");
-        let data = fs::symlink_metadata(&path).map_err(read)?;
+    let read = |e: std::io::Error| format!("cannot read a thing in `{folder}`: {e}");
+    // Gives the size of a file, or `None` for a folder. Each other thing is not plain.
+    let examine = |path: &Path| -> Result<Option<u64>, String> {
+        let (name, data) = (path.display(), fs::symlink_metadata(path).map_err(read)?);
         if data.dev() != device {
             return Err(format!("`{name}` is on a different file system"));
         }
-        if data.is_dir() {
-            for entry in fs::read_dir(&path).map_err(read)? {
-                paths.push(entry.map_err(read)?.path());
-            }
-        } else if !data.is_file() {
+        if !data.is_dir() && !data.is_file() {
             return Err(format!("`{name}` is not a file and not a folder"));
-        } else if data.nlink() != 1 {
+        }
+        if data.is_file() && data.nlink() != 1 {
             return Err(format!("`{name}` has {} names", data.nlink()));
-        } else {
-            (files, bytes) = (files + 1, add(bytes, data.len()));
+        }
+        Ok(data.is_file().then_some(data.len()))
+    };
+    if examine(Path::new(folder))?.is_some() {
+        return Err(format!("`{folder}` is not a folder"));
+    }
+    // One open folder for each level, and no list of the names in a folder. Thus a folder
+    // with very many names does not fill the memory.
+    let (mut files, mut bytes) = (0, 0);
+    let mut open = vec![fs::read_dir(folder).map_err(read)?];
+    while let Some(names) = open.last_mut() {
+        let Some(entry) = names.next() else {
+            open.pop();
+            continue;
+        };
+        let path = entry.map_err(read)?.path();
+        let Some(size) = examine(&path)? else {
+            open.push(fs::read_dir(&path).map_err(read)?);
+            continue;
+        };
+        (files, bytes) = (files + 1, add(bytes, size));
+        if files > most.0 || bytes > u128::from(most.1) {
+            break;
         }
     }
     Ok((files, bytes))
@@ -377,7 +393,8 @@ mod tests {
             folder.to_str().unwrap(),
             fs::metadata(&folder).unwrap().dev(),
         );
-        let (good, refused) = (plain(name, device), plain(name, device + 1));
+        let all = (u64::MAX, u64::MAX);
+        let (good, refused) = (plain(name, device, all), plain(name, device + 1, all));
         fs::remove_dir_all(&folder).unwrap();
         assert_eq!(good, Ok((1, 4)));
         let refused = refused.unwrap_err();
@@ -385,6 +402,27 @@ mod tests {
             refused.ends_with("is on a different file system"),
             "{refused}"
         );
+    }
+
+    /// `plain` stops its count at the first file that is above a limit of files or of bytes.
+    /// Thus a folder with very many files does not take much time, and zerotrust knows that
+    /// the folder is above the limit. With no file above a limit, the count is complete.
+    #[test]
+    fn plain_stops_its_count_at_the_first_file_above_a_limit() {
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let folder = root.join(format!("zerotrust_count_{}", std::process::id()));
+        fs::create_dir_all(folder.join("more")).unwrap();
+        for file in ["a", "b", "c", "more/d", "more/e"] {
+            fs::write(folder.join(file), "data").unwrap();
+        }
+        let (name, device) = (
+            folder.to_str().unwrap(),
+            fs::metadata(&folder).unwrap().dev(),
+        );
+        let counts = [(u64::MAX, u64::MAX), (5, 20), (2, u64::MAX), (u64::MAX, 6)]
+            .map(|most| plain(name, device, most));
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(counts, [Ok((5, 20)), Ok((5, 20)), Ok((3, 12)), Ok((2, 8))]);
     }
 
     /// The sizes of files can have a sum above 2^64: a file with no data on the disk can say

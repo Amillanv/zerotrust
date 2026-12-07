@@ -3926,10 +3926,21 @@ fn a_status_of_execute_that_is_not_0_gives_incomplete() {
 fn an_execute_that_does_not_end_in_the_time_limit_gives_incomplete() {
     let (project, anchor) = box_project("validate_time", [1, 3, 100], "exec /bin/sleep 30", "");
     let start = Instant::now();
-    let cause = "`execute` did not end with a status before the limit `seconds: 1`";
+    let cause = "`execute` did not end in the limit `seconds`";
     assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
     assert!(start.elapsed() < Duration::from_secs(8));
     assert_eq!(stops(&project), 2);
+}
+
+/// A command that a signal stops has no status. That gives INCOMPLETE, and the cause is not
+/// the time limit: here `execute` stops itself with a signal at once.
+#[test]
+fn an_execute_that_a_signal_stops_gives_incomplete() {
+    let (project, anchor) = box_project("validate_signal", [5, 3, 100], "kill -9 $$", "");
+    let start = Instant::now();
+    let cause = "`execute` ended with no status: a signal stopped it";
+    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert!(start.elapsed() < Duration::from_secs(4));
 }
 
 /// Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10). Before
@@ -4013,11 +4024,10 @@ fn validate_runs_no_command_when_the_project_does_not_agree_with_the_seal() {
 /// Each thing in the folder of the submission must be plain: a folder, or a file with one
 /// name (SPEC.md, "Submission"). A link can show a file that is not in the submission, and a
 /// file with a second name can change through that name. Before `execute`, a thing that is
-/// not plain gives ERROR. zerotrust examines the submission after `stop`: only then no box is
-/// alive. Thus `stop` runs one time, and `execute` does not run.
+/// not plain gives ERROR, and no command runs.
 #[cfg(unix)]
 #[test]
-fn a_submission_that_is_not_plain_gives_error_and_execute_does_not_run() {
+fn a_submission_that_is_not_plain_gives_error_and_no_command_runs() {
     type Change<'a> = &'a dyn Fn(&Path);
     let cases: [(&str, Change); 3] = [
         ("link", &|folder| {
@@ -4038,7 +4048,7 @@ fn a_submission_that_is_not_plain_gives_error_and_execute_does_not_run() {
             output.starts_with("ERROR the submission is not plain: "),
             "{name}: {output}"
         );
-        assert!(stops(&project) == 1 && !project.join("outputs").exists());
+        assert!(stops(&project) == 0 && !project.join("outputs").exists());
     }
 }
 
@@ -4046,7 +4056,8 @@ fn a_submission_that_is_not_plain_gives_error_and_execute_does_not_run() {
 /// a file before that moment. Thus zerotrust examines the project and the submission again
 /// after `stop`, and `execute` gets only what zerotrust examined then. Here `stop` changes a
 /// protected file at its first run: `validate` gives FAIL, and `execute` does not run. A
-/// second `stop` puts a link in the place of a file of the submission: `validate` gives ERROR.
+/// second `stop` puts a link in the place of a file of the submission, and a third one
+/// changes bytes of that file and keeps its size: `validate` gives ERROR.
 #[test]
 fn a_change_while_stop_runs_is_found_before_execute() {
     let execute = "echo ran > ran.txt\necho answer > outputs/answer.txt";
@@ -4075,30 +4086,34 @@ fn a_change_while_stop_runs_is_found_before_execute() {
         "{output}"
     );
     assert!(execute_did_not_run(&project));
+    let stop = "[ -e changed ] || echo \"the work of an AGENT\" > candidate/solve.txt\n\
+        echo yes > changed";
+    let (project, anchor) = box_project("validate_stop_changes_bytes", [5, 3, 100], execute, stop);
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 2, "{output}");
+    assert!(
+        output.starts_with("ERROR the submission changed while `stop` ran."),
+        "{output}"
+    );
+    assert!(execute_did_not_run(&project));
 }
 
-/// A lock that stays stops each `seal` and each `validate`. If zerotrust cannot remove its
-/// lock, one line says that, with the path and with what to do. The result of the validation
-/// does not change. Here `execute` takes away the permission to write in the anchor.
-#[cfg(unix)]
+/// If zerotrust cannot remove its lock, one line says that, with the path and with what to
+/// do: a lock that stays stops each `seal` and each `validate`. The result of the validation
+/// does not change. Here `execute` moves the lock away. Thus the removal fails on each
+/// computer, also for a user who can write each file.
 #[test]
 fn a_lock_that_zerotrust_cannot_remove_gets_a_line() {
-    use std::os::unix::fs::PermissionsExt;
-    let execute = "echo answer > outputs/answer.txt\n/bin/chmod a-w ../anchor";
-    let (project, anchor) = box_project("validate_lock_stays", [5, 3, 100], execute, "");
+    let execute = "echo answer > outputs/answer.txt\n/bin/mv ../anchor/new ../anchor/moved";
+    let (project, anchor) = box_project("validate_lock_moved", [5, 3, 100], execute, "");
     let (status, output) = validate(&project, &anchor);
-    // The permission comes back first: a test that fails must not leave a folder that the
-    // next run cannot remove.
-    fs::set_permissions(&anchor, fs::Permissions::from_mode(0o755)).unwrap();
-    let lock = anchor.join("new");
-    let stays = format!(
-        "zerotrust cannot remove the lock `{}`: Permission denied (os error 13). Delete that folder before the next `seal` or `validate`.\n",
-        lock.display()
+    let lock = format!(
+        "zerotrust cannot remove the lock `{}`: No such file or directory (os error 2). If that folder is there, delete it before the next `seal` or `validate`.\n",
+        anchor.join("new").display()
     );
     let files = "Submission files: 1. Output files: 1, 7 bytes.\n";
-    assert_eq!(output, format!("{files}{stays}{NO_CERTIFICATE}"));
+    assert_eq!(output, format!("{files}{lock}{NO_CERTIFICATE}"));
     assert_eq!(status, 2);
-    assert!(lock.exists());
 }
 
 /// After `execute`, a thing in the outputs that is not plain gives INCOMPLETE: a link, a file
@@ -4144,16 +4159,17 @@ fn outputs_that_are_not_plain_give_incomplete() {
 }
 
 /// Outputs above a limit give INCOMPLETE: more files than `files`, or more bytes than `bytes`.
-/// The numbers at the limits are good: a different test has them.
+/// The numbers at the limits are good: a different test has them. The cause has the limits and
+/// no count: zerotrust stops its count at the first file above a limit.
 #[test]
 fn outputs_above_a_limit_give_incomplete() {
     let execute = "for name in a b c d; do echo $name > outputs/$name; done";
     let (project, anchor) = box_project("validate_files", [5, 3, 100], execute, "");
-    let cause = "the outputs are above a limit: files 4 of 3, bytes 8 of 100";
+    let cause = "the outputs are above a limit: `files: 3`, `bytes: 100`";
     assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
     let execute = "echo 0123456789 > outputs/a";
     let (project, anchor) = box_project("validate_bytes", [5, 3, 10], execute, "");
-    let cause = "the outputs are above a limit: files 1 of 3, bytes 11 of 10";
+    let cause = "the outputs are above a limit: `files: 3`, `bytes: 10`";
     assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
 }
 
@@ -4179,21 +4195,21 @@ fn a_file_that_changed_during_execute_gives_incomplete() {
     let execute = "/bin/rm data/iris.data\n/bin/ln -s ../candidate/solve.txt data/iris.data";
     let (project, anchor) = box_project("validate_no_comparison", [5, 3, 100], execute, "");
     let (status, output) = validate(&project, &anchor);
-    let cause = incomplete("zerotrust cannot examine the protected files after `execute`");
+    let cause =
+        incomplete("zerotrust cannot examine the policy or a protected file after `execute`");
     assert_eq!(status, 2);
     assert!(
         output.starts_with("~ the policy names `data/`: ") && output.ends_with(&cause),
         "{output}"
     );
     // The second command changes bytes and keeps the size of the file: only the hashes show
-    // it. The third one changes no byte of the submission: it gives a file a second name.
+    // it.
     let cases = [
         ("bytes", "echo more >> candidate/solve.txt"),
         (
             "same_size",
             "echo \"the work of an AGENT\" > candidate/solve.txt",
         ),
-        ("name", "/bin/ln candidate/solve.txt second"),
     ];
     for (name, execute) in cases {
         let name = format!("validate_changed_submission_{name}");
@@ -4205,6 +4221,13 @@ fn a_file_that_changed_during_execute_gives_incomplete() {
             "{name}"
         );
     }
+    // This command changes no byte of the submission: it gives a file a second name. Then
+    // zerotrust does not read the submission, and the cause says that.
+    let execute = "/bin/ln candidate/solve.txt second";
+    let (project, anchor) = box_project("validate_named_submission", [5, 3, 100], execute, "");
+    let cause = incomplete("zerotrust cannot examine the submission after `execute`");
+    let detail = "~ `candidate/solve.txt` has 2 names\n";
+    assert_eq!(validate(&project, &anchor), (2, format!("{detail}{cause}")));
 }
 
 /// The anchor has the lock of `seal` during the validation (SPEC.md, the row of Stage 3).
