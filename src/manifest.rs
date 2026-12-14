@@ -124,16 +124,23 @@ fn add(sum: u128, size: u64) -> u128 {
 }
 
 /// Makes the new folder of the outputs. A folder that is there is an error: a file in it can
-/// be from a different run. The folders above it must be real folders, and the new folder
-/// must be on the file system with this number: a link or a mount above the outputs can move
-/// them out of the project.
+/// be from a different run. The folders above it must be real folders, on the file system
+/// with this number: a link or a mount above the outputs can move them out of the project. A
+/// new folder is on the file system of the folder above it. Thus zerotrust examines that
+/// folder first, and it makes no folder on a different file system.
 pub fn make(folder: &str, device: u64) -> Result<(), String> {
     above(folder)?;
+    let parent = Path::new(folder).parent();
+    let parent = parent
+        .filter(|parent| *parent != Path::new(""))
+        .unwrap_or(Path::new("."));
+    let name = parent.display();
+    let data = fs::metadata(parent).map_err(|e| format!("cannot read `{name}`: {e}"))?;
+    if data.dev() != device {
+        return Err(format!("`{name}` is on a different file system"));
+    }
     fs::create_dir(folder).map_err(|e| {
         format!("cannot make the folder `{folder}/`: {e}. Only `validate` makes the outputs: move an old folder away.")
-    })?;
-    plain(folder, device, (0, 0)).map(|_| ()).inspect_err(|_| {
-        let _ = fs::remove_dir(folder);
     })
 }
 
@@ -437,10 +444,10 @@ mod tests {
         assert_eq!(add(most, u64::MAX), 2 * most);
     }
 
-    /// `make` makes the new folder of the outputs. A folder that is there is an error. A new
-    /// folder on a different file system is an error also, and `make` removes it: a mount
-    /// above the outputs can move them out of the project. A test cannot make a second file
-    /// system. Thus this test gives a number that is not the number of the folder.
+    /// `make` makes the new folder of the outputs. A folder that is there is an error. A
+    /// place on a different file system is an error also, and `make` makes no folder there: a
+    /// mount above the outputs can move them out of the project. A test cannot make a second
+    /// file system. Thus this test gives a number that is not the number of the folder.
     #[test]
     fn make_refuses_a_folder_that_is_there_and_a_different_file_system() {
         let root = fs::canonicalize(std::env::temp_dir()).unwrap();
@@ -451,8 +458,9 @@ mod tests {
         let _ = fs::remove_dir(&folder);
         let (first, second) = (make(name, device), make(name, device));
         fs::remove_dir(&folder).unwrap();
-        let other = other.unwrap_err();
-        assert!(other.ends_with("is on a different file system"), "{other}");
+        // zerotrust examines the folder above the new folder, before it makes a thing.
+        let above = format!("`{}` is on a different file system", root.display());
+        assert_eq!(other, Err(above));
         assert!(!stays);
         assert_eq!(first, Ok(()));
         let second = second.unwrap_err();

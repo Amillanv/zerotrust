@@ -3922,14 +3922,33 @@ fn a_status_of_execute_that_is_not_0_gives_incomplete() {
 
 /// A command that does not end in `seconds` gives INCOMPLETE. zerotrust stops the program
 /// that it started, and then it runs `stop`: only `stop` can show that no box is alive.
+/// zerotrust does not wait for the program that it stopped: a program that it cannot stop must
+/// not stop the validation.
 #[test]
 fn an_execute_that_does_not_end_in_the_time_limit_gives_incomplete() {
-    let (project, anchor) = box_project("validate_time", [1, 3, 100], "exec /bin/sleep 30", "");
+    // The program writes its process number, and then it is `sleep` with the same number.
+    let execute = "echo $$ > program.txt\nexec /bin/sleep 30";
+    let (project, anchor) = box_project("validate_time", [1, 3, 100], execute, "");
     let start = Instant::now();
     let cause = "`execute` did not end in the limit `seconds`";
     assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
     assert!(start.elapsed() < Duration::from_secs(8));
     assert_eq!(stops(&project), 2);
+    // zerotrust stopped the program that it started: soon no process has that number.
+    let program = fs::read_to_string(project.join("program.txt")).unwrap();
+    let runs = || {
+        let mut look = Command::new("/bin/kill");
+        look.args(["-0", program.trim()]).stderr(Stdio::null());
+        look.status().unwrap().success()
+    };
+    let start = Instant::now();
+    while runs() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the program runs after the limit"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A command that a signal stops has no status. That gives INCOMPLETE, and the cause is not

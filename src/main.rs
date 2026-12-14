@@ -507,10 +507,10 @@ fn run(command: &[String], seconds: u64) -> Result<Ended, String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    // The program can run still, and zerotrust stops it. `stop` must stop its box.
+    // The program can run still, and zerotrust stops it. zerotrust does not wait for it: a
+    // program that zerotrust cannot stop must not stop the validation. `stop` must stop its box.
     if ended.is_err() {
         let _ = child.kill();
-        let _ = child.wait();
     }
     Ok(ended)
 }
