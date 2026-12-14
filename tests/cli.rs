@@ -4154,34 +4154,53 @@ fn a_change_while_stop_runs_is_found_before_execute() {
         "{output}"
     );
     assert!(execute_did_not_run(&project));
+    // The first `stop` moves the lock of zerotrust away, or it puts a seal 2 into the anchor:
+    // the seal of this validation is not the newest seal.
+    let cases = [
+        ("lock", "/bin/mv ../anchor/new ../anchor/moved"),
+        ("seal", "/bin/cp -R ../anchor/seals/1 ../anchor/seals/2"),
+    ];
+    for (name, change) in cases {
+        let stop = format!("[ -e changed ] || {change}\necho yes > changed");
+        let name = format!("validate_stop_changes_{name}");
+        let (project, anchor) = box_project(&name, [5, 3, 100], execute, &stop);
+        let error = "ERROR the lock or the seals of the anchor changed while `stop` ran. No submission ran. Run `validate` again.\n";
+        assert_eq!(validate(&project, &anchor), (2, error.into()), "{name}");
+        assert!(execute_did_not_run(&project), "{name}");
+        assert!(!anchor.join("new").exists(), "{name}");
+    }
 }
 
 /// If zerotrust cannot remove its lock, one line says that, with the path and with what to
 /// do: a lock that stays stops each `seal` and each `validate`. The result of the validation
-/// does not change. Here the last `stop` puts a file into the lock, and takes away the
-/// permission to change that folder. The user `root` can remove it: do not run this test as
-/// `root`.
-#[cfg(unix)]
+/// does not change. zerotrust removes only an empty folder: it deletes no file that a
+/// different program wrote. Here the last `stop` puts a file into the lock. Thus the removal
+/// fails on each computer, also for a user who can write each file.
 #[test]
 fn a_lock_that_zerotrust_cannot_remove_gets_a_line() {
-    use std::os::unix::fs::PermissionsExt;
     // `stop` changes the lock only after `evaluate` wrote its file.
     let evaluate = "echo \"score 1\"\necho judged > judged.txt";
-    let stop = "[ ! -e judged.txt ] || {\necho more > ../anchor/new/more\n\
-        /bin/chmod 555 ../anchor/new\n}";
+    let stop = "[ ! -e judged.txt ] || echo more > ../anchor/new/more";
     let (project, anchor) = judge_project("validate_lock_stays", evaluate, stop);
     let (status, output) = validate(&project, &anchor);
-    // The folder gets its permission back before each assertion: the next run of this test
-    // must remove it.
-    let _ = fs::set_permissions(anchor.join("new"), fs::Permissions::from_mode(0o755));
-    let lock = format!(
-        "zerotrust cannot remove the lock `{}`: Permission denied (os error 13). If that folder is there, delete it before the next `seal` or `validate`.\n",
+    // The number of the error is 66 on macOS, and 39 on Linux.
+    let start = format!(
+        "{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\nzerotrust cannot remove the lock `{}`: Directory not empty (os error ",
         anchor.join("new").display()
     );
-    let lines = "Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n";
-    assert_eq!(output, format!("{ONE_ANSWER}{lines}{lock}{NO_CERTIFICATE}"));
+    let end = format!(
+        "). If that folder is there, delete it before the next `seal` or `validate`.\n{NO_CERTIFICATE}"
+    );
+    assert!(
+        output.starts_with(&start) && output.ends_with(&end),
+        "{output}"
+    );
+    assert_eq!(output.lines().count(), 5, "{output}");
     assert_eq!(status, 2);
-    assert!(anchor.join("new/more").exists());
+    assert_eq!(
+        fs::read_to_string(anchor.join("new/more")).unwrap(),
+        "more\n"
+    );
 }
 
 /// zerotrust gives a judgment only while it has the lock that it made: with no lock, a
@@ -4209,7 +4228,7 @@ fn zerotrust_gives_no_judgment_and_removes_no_folder_when_it_has_no_lock() {
         let stop = format!("[ ! -e judged.txt ] || {{\n{away}\n}}");
         let name = format!("validate_lock_{name}");
         let (project, anchor) = judge_project(&name, evaluate, &stop);
-        let cause = incomplete("zerotrust has no lock after `evaluate`");
+        let cause = incomplete("the lock or the seals of the anchor changed during `evaluate`");
         let expected = format!("{ONE_ANSWER}{cause}");
         assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
         let policy = fs::read_to_string(anchor.join("new/policy")).ok();
@@ -4222,10 +4241,43 @@ fn zerotrust_gives_no_judgment_and_removes_no_folder_when_it_has_no_lock() {
         "",
     ];
     let (project, anchor) = scripts_project("validate_lock_moved_early", [5, 3, 100], scripts);
-    let cause = incomplete("zerotrust has no lock after `execute`");
+    let cause = incomplete("the lock or the seals of the anchor changed during `execute`");
     assert_eq!(validate(&project, &anchor), (2, cause));
     assert!(!project.join("judged.txt").exists());
     assert_eq!(stops(&project), 2);
+}
+
+/// The lock is for one thing: the seal of the validation stays the newest seal to the end. A
+/// program that can write the anchor can go around each lock. Thus zerotrust reads the number
+/// of the newest seal again after each command. Here `evaluate` moves the lock away, puts a
+/// seal 2 into the anchor, and moves the lock back: zerotrust has its lock at the end, and
+/// the outcome is INCOMPLETE. An anchor that zerotrust cannot examine gives INCOMPLETE also.
+#[test]
+fn a_seal_that_comes_during_the_validation_gives_no_judgment() {
+    let evaluate = "/bin/mv ../anchor/new ../anchor/aside\n\
+        /bin/cp -R ../anchor/seals/1 ../anchor/seals/2\n\
+        /bin/mv ../anchor/aside ../anchor/new\necho \"score 1\"";
+    let (project, anchor) = judge_project("validate_seal_during", evaluate, "");
+    let files = "the lock or the seals of the anchor";
+    let cause = incomplete(&format!("{files} changed during `evaluate`"));
+    let expected = format!("{ONE_ANSWER}{cause}");
+    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert!(anchor.join("seals/2").exists());
+    assert!(!anchor.join("new").exists());
+    // A file in `seals` is not a seal: zerotrust cannot read the number of the newest seal.
+    let evaluate = "echo more > ../anchor/seals/more\necho \"score 1\"";
+    let (project, anchor) = judge_project("validate_seal_not_read", evaluate, "");
+    let (status, output) = validate(&project, &anchor);
+    let cause = incomplete(&format!(
+        "zerotrust cannot examine {files} after `evaluate`"
+    ));
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with(&format!("{ONE_ANSWER}~ `"))
+            && output.contains("more` is not a seal.")
+            && output.ends_with(&cause),
+        "{output}"
+    );
 }
 
 /// After `execute`, a thing in the outputs that is not plain gives INCOMPLETE: a link, a file
@@ -4624,9 +4676,11 @@ fn the_line_of_the_measurement_is_one_line() {
     }
 }
 
-/// What `evaluate` prints goes into a pipe, and zerotrust keeps it in its memory. Thus a
-/// command writes no byte into the anchor, and it cannot change a byte that it printed. Here
-/// `evaluate` examines its output, and the work folder of the anchor: that folder has no file.
+/// What `evaluate` prints goes into a pipe, and zerotrust keeps it in its memory. Thus
+/// zerotrust gives `evaluate` no open file of the anchor, and `evaluate` cannot change a byte
+/// that it printed. Here `evaluate` examines its output, and the work folder of the anchor:
+/// that folder has no file. This is not a limit of what a command can write by a path: the
+/// anchor must be a place that a command of the policy does not write.
 #[test]
 fn the_output_of_evaluate_is_a_pipe_and_the_anchor_gets_no_file() {
     let evaluate = "[ -p /dev/stdout ] || exit 8\n\

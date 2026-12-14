@@ -484,11 +484,12 @@ fn compare(
 /// change of an argument, an empty environment, no input, and the project folder as the
 /// working folder. What the command prints goes to no place: a submission cannot write a
 /// line of zerotrust. Only `evaluate` has `printed`: its output is a pipe, and a second
-/// thread reads the pipe into the memory of zerotrust. Thus a command writes no byte into the
-/// anchor, and it cannot change a byte that it printed. Such a command ends when its program
-/// ended and its output ended: then no program can print more. Gives how the command
-/// ended. If it did not end in `seconds`, zerotrust stops the program that it started. That
-/// program can have a box that lives on: only `stop` can show that no box is alive.
+/// thread reads the pipe into the memory of zerotrust. Thus zerotrust gives a command no open
+/// file of the anchor, and a command cannot change a byte that it printed. Such a command
+/// ends when its program ended and its output ended: then no program can print more. Gives
+/// how the command ended. If it did not end in `seconds`, zerotrust stops the program that
+/// it started. That program can have a box that lives on: only `stop` can show that no box
+/// is alive.
 fn run(command: &[String], seconds: u64, printed: Option<&mut Vec<u8>>) -> Result<Ended, String> {
     let (program, arguments) = command.split_first().ok_or("a command has no program.")?;
     let keep = printed.is_some();
@@ -502,10 +503,12 @@ fn run(command: &[String], seconds: u64, printed: Option<&mut Vec<u8>>) -> Resul
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start `{program}`: {e}."))?;
-    // A second thread reads the pipe to its end. A command with no pipe printed no byte.
-    let pipe = child.stdout.take();
-    let mut reader = pipe.map(|mut pipe| std::thread::spawn(move || capture(&mut pipe)));
-    let mut all = reader.is_none().then(|| Ok(Vec::new()));
+    // A second thread reads the pipe to its end. A command with no pipe printed no byte. If
+    // zerotrust cannot start the thread, the command has no good end: `stop` runs after it.
+    let (pipe, thread) = (child.stdout.take(), std::thread::Builder::new());
+    let mut reader = pipe.and_then(|mut pipe| thread.spawn(move || capture(&mut pipe)).ok());
+    let no_thread = if keep { Err(UNREAD) } else { Ok(Vec::new()) };
+    let mut all = reader.is_none().then_some(no_thread);
     let ended = loop {
         if let Some(thread) = reader.take_if(|thread| thread.is_finished()) {
             all = Some(thread.join().unwrap_or(Err(UNREAD)));
@@ -539,14 +542,16 @@ fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
     let new = anchor::begin(&anchor)?;
     // zerotrust has the lock while the folder at that path is the folder that it made. It
     // keeps that folder open: thus the disk gives its number to no other folder. A different
-    // folder there is the lock of a different command, and zerotrust does not remove it.
+    // folder there is the lock of a different command, and zerotrust does not remove it. It
+    // removes only an empty folder: it deletes no file that a different program wrote. A
+    // program that can write the anchor can change the folder after zerotrust examined it.
     let lock = fs::File::open(&new);
     let number = |data: Option<fs::Metadata>| data.map(|data| (data.dev(), data.ino()));
     let made = || number(lock.as_ref().ok().and_then(|lock| lock.metadata().ok()));
     let held = || made().is_some() && made() == number(fs::symlink_metadata(&new).ok());
     let result = judge(&anchor, &held);
     // A lock that stays stops each `seal` and each `validate`: the owner must know it.
-    if let Some(Err(e)) = held().then(|| fs::remove_dir_all(&new)) {
+    if let Some(Err(e)) = held().then(|| fs::remove_dir(&new)) {
         line(&format!(
             "zerotrust cannot remove the lock `{}`: {e}. If that folder is there, delete it before the next `seal` or `validate`.",
             new.display()
@@ -603,6 +608,9 @@ fn judge(anchor: &Path, held: &dyn Fn() -> bool) -> Result<ExitCode, String> {
         let most = (seen.0.0, u64::try_from(seen.0.1).unwrap_or(u64::MAX));
         Ok(plain(folder, most)? == seen.0 && hashes(folder)? == seen.1)
     };
+    // zerotrust has its lock, and the seal of the validation is the newest seal. A program
+    // that can write the anchor can go around a lock: thus zerotrust reads the number again.
+    let anchored = || Ok::<bool, String>(held() && anchor::newest(anchor)? == number);
     // Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10).
     if run(&stop, seconds, None)? != Ok(0) {
         return Err("`stop` did not end with the status 0. No submission ran. Examine the command `stop` of the policy.".into());
@@ -620,6 +628,9 @@ fn judge(anchor: &Path, held: &dyn Fn() -> bool) -> Result<ExitCode, String> {
             "the submission changed while `stop` ran. No submission ran. Run `validate` again."
                 .into(),
         );
+    }
+    if !anchored()? {
+        return Err("the lock or the seals of the anchor changed while `stop` ran. No submission ran. Run `validate` again.".into());
     }
     let made = outputs.trim_end_matches('/');
     manifest::make(made, project.dev())?;
@@ -642,21 +653,18 @@ fn judge(anchor: &Path, held: &dyn Fn() -> bool) -> Result<ExitCode, String> {
                 ))
             }
         };
-        // After each command: `stop`, then the project, then the submission. zerotrust does
-        // these for each status of the command.
+        // After each command: `stop`, then the project, the submission, and the anchor.
+        // zerotrust does these for each status of the command.
         let after = |command: &str| {
             if run(&stop, seconds, None).unwrap_or(Err("")) != Ok(0) {
                 return Some(format!(
                     "`stop` did not end with the status 0 after `{command}`"
                 ));
             }
-            // With no lock, a different command can add a seal: zerotrust gives no judgment.
-            if !held() {
-                return Some(format!("zerotrust has no lock after `{command}`"));
-            }
             let agrees = compare(number, &sealed, "~").map(|rules| rules.is_some());
             cause(agrees, "the policy or a protected file", command)
                 .or_else(|| cause(same(&submission, &work), "the submission", command))
+                .or_else(|| cause(anchored(), "the lock or the seals of the anchor", command))
         };
         if let Some(cause) = after("execute") {
             break 'judged Err(cause);
@@ -740,7 +748,7 @@ type Ended = Result<i32, &'static str>;
 const LATE: &str = "did not end in the limit `seconds`";
 const SIGNAL: &str = "ended with no status: a signal stopped it";
 const LOUD: &str = "printed more than 1048576 bytes";
-const UNREAD: &str = "printed what zerotrust cannot read";
+const UNREAD: &str = "has an output that zerotrust cannot read";
 /// The most bytes that `evaluate` can print: a measurement has this limit.
 const MOST: u64 = 1 << 20;
 
