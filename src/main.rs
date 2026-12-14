@@ -483,17 +483,18 @@ fn compare(
 /// Starts one command of the sealed policy as it is (SPEC.md, decision 10): no shell, no
 /// change of an argument, an empty environment, no input, and the project folder as the
 /// working folder. What the command prints goes to no place: a submission cannot write a
-/// line of zerotrust. Only `evaluate` has an `output`: a new file that gets what it prints.
+/// line of zerotrust. Only `evaluate` has an `output`: an open file that gets what it prints.
 /// zerotrust reads the size of that file at each look, and thus it needs no second thread to
 /// keep a pipe empty. Gives how the command ended. If it did not end in `seconds`, zerotrust
 /// stops the program that it started. That program can have a box that lives on: only `stop`
 /// can show that no box is alive.
-fn run(command: &[String], seconds: u64, output: Option<&Path>) -> Result<Ended, String> {
+fn run(command: &[String], seconds: u64, output: Option<&fs::File>) -> Result<Ended, String> {
     let (program, arguments) = command.split_first().ok_or("a command has no program.")?;
     let printed = match output {
-        Some(path) => fs::File::create_new(path)
+        Some(file) => file
+            .try_clone()
             .map(Stdio::from)
-            .map_err(|e| format!("cannot make `{}`: {e}.", path.display()))?,
+            .map_err(|e| format!("cannot give `{program}` the file for its output: {e}."))?,
         None => Stdio::null(),
     };
     // The time to start the program is a part of the limit.
@@ -507,12 +508,16 @@ fn run(command: &[String], seconds: u64, output: Option<&Path>) -> Result<Ended,
         .spawn()
         .map_err(|e| format!("cannot start `{program}`: {e}."))?;
     let ended = loop {
-        let Ok(ended) = child.try_wait() else {
-            break Err("has a status that zerotrust cannot read");
+        // The state of the command: its end, and the number of bytes that it printed. A state
+        // that zerotrust cannot read is not a size of 0: the command has no good end.
+        let size = |file: &fs::File| file.metadata().map(|data| data.len());
+        let state = child
+            .try_wait()
+            .and_then(|ended| Ok((ended, output.map_or(Ok(0), size)?)));
+        let Ok((ended, printed)) = state else {
+            break Err("has a state that zerotrust cannot read");
         };
-        let size = output.and_then(|path| fs::metadata(path).ok());
-        let size = size.map_or(0, |data| data.len());
-        if let Some(known) = look(ended, start.elapsed(), seconds, size) {
+        if let Some(known) = look(ended, start.elapsed(), seconds, printed) {
             break known;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -576,16 +581,20 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
     // The submission has no limit of files and of bytes. The plain check comes before the
     // hashes: zerotrust reads no file that is not plain.
     let all = (u64::MAX, u64::MAX);
-    let see = |folder: &String| -> Result<Seen, String> {
-        let counts = plain(folder, all)?;
-        Ok((counts, manifest::build(std::slice::from_ref(folder), true)?))
-    };
-    let not_plain = |what: String| {
+    let hashes = |folder: &String| manifest::build(std::slice::from_ref(folder), true);
+    let counts = plain(&submission, all).map_err(|what| {
         format!(
             "the submission is not plain: {what}. Each thing in the folder of the submission must be a folder, or a file with one name."
         )
+    })?;
+    let work: Seen = (counts, hashes(&submission)?);
+    // Says if a folder is as zerotrust saw it. The count comes first, and it stops at the
+    // first file above the numbers that zerotrust saw: zerotrust makes no hash of a folder
+    // that has more.
+    let same = |folder: &String, seen: &Seen| -> Result<bool, String> {
+        let most = (seen.0.0, u64::try_from(seen.0.1).unwrap_or(u64::MAX));
+        Ok(plain(folder, most)? == seen.0 && hashes(folder)? == seen.1)
     };
-    let work = see(&submission).map_err(not_plain)?;
     // Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10).
     if run(&stop, seconds, None)? != Ok(0) {
         return Err("`stop` did not end with the status 0. No submission ran. Examine the command `stop` of the policy.".into());
@@ -595,7 +604,10 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
     if compare(number, &sealed, "FAIL")?.is_none() {
         return Ok(ExitCode::from(FAIL));
     }
-    if see(&submission).map_err(not_plain)? != work {
+    let unchanged = same(&submission, &work).map_err(|what| {
+        format!("zerotrust cannot examine the submission after `stop`: {what}. No submission ran.")
+    })?;
+    if !unchanged {
         return Err(
             "the submission changed while `stop` ran. No submission ran. Run `validate` again."
                 .into(),
@@ -631,9 +643,8 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
                 ));
             }
             let agrees = compare(number, &sealed, "~").map(|rules| rules.is_some());
-            let unchanged = || see(&submission).map(|now| now == work);
             cause(agrees, "the policy or a protected file", command)
-                .or_else(|| cause(unchanged(), "the submission", command))
+                .or_else(|| cause(same(&submission, &work), "the submission", command))
         };
         if let Some(cause) = after("execute") {
             break 'judged Err(cause);
@@ -644,7 +655,7 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
             Err(why) => break 'judged Err(format!("`execute` {why}")),
         }
         // The count of the outputs stops at the first file above a limit.
-        match plain(&outputs, (files, bytes)) {
+        let counts = match plain(&outputs, (files, bytes)) {
             Err(what) => {
                 line(&format!("~ {what}"));
                 break 'judged Err("a thing in the outputs is not plain".into());
@@ -654,29 +665,33 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
                     "the outputs are above a limit: `files: {files}`, `bytes: {bytes}`"
                 ));
             }
-            Ok((n, b)) => line(&format!(
-                "Submission files: {}. Output files: {n}, {b} bytes.",
-                work.0.0
-            )),
-        }
+            Ok(counts) => counts,
+        };
+        line(&format!(
+            "Submission files: {}. Output files: {}, {} bytes.",
+            work.0.0, counts.0, counts.1
+        ));
         // The outputs that `evaluate` gets. After `evaluate`, they must be the same.
-        let results = see(&outputs);
+        let results = hashes(&outputs).map(|hashes| (counts, hashes));
         let seen = results.as_ref().map(|_| true).map_err(String::clone);
         if let Some(cause) = cause(seen, "the outputs", "execute") {
             break 'judged Err(cause);
         }
-        // `evaluate` prints the measurement into a file in the work folder of the anchor.
-        // zerotrust reads it one time, when `evaluate` ended, and not more than its limit: a
-        // program that `evaluate` left can write the file still.
-        let printed = new.join("output");
-        let evaluated = run(&evaluate, seconds, Some(&printed));
-        let mut measurement = Vec::new();
-        let read =
-            fs::File::open(&printed).and_then(|file| file.take(MOST).read_to_end(&mut measurement));
+        // `evaluate` prints the measurement into a new file in the work folder of the anchor.
+        // zerotrust keeps one handle of the file for its size, and a second one to read it: a
+        // different file at that path is not the measurement.
+        let path = new.join("output");
+        let capture = fs::File::create_new(&path)
+            .and_then(|printed| Ok((printed, fs::File::open(&path)?)))
+            .map_err(|e| format!("cannot make `{}`: {e}.", path.display()));
+        let evaluated = match &capture {
+            Ok((printed, _)) => run(&evaluate, seconds, Some(printed)),
+            Err(what) => Err(what.clone()),
+        };
         if let Some(cause) = after("evaluate") {
             break 'judged Err(cause);
         }
-        let unchanged = see(&outputs).map(|now| Ok(now) == results);
+        let unchanged = results.and_then(|seen| same(&outputs, &seen));
         if let Some(cause) = cause(unchanged, "the outputs", "evaluate") {
             break 'judged Err(cause);
         }
@@ -688,8 +703,19 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
                 break 'judged Err("zerotrust cannot start `evaluate`".into());
             }
         };
+        // Now no box is alive, and no program writes the file. zerotrust reads all of it. One
+        // byte above the limit shows a measurement that is too long: zerotrust does not use
+        // a part of a measurement.
+        let mut measurement = Vec::new();
+        let read = capture.and_then(|(_, file)| {
+            let read = file.take(MOST + 1).read_to_end(&mut measurement);
+            read.map_err(|e| e.to_string())
+        });
         if read.is_err() {
             break 'judged Err("zerotrust cannot read what `evaluate` printed".into());
+        }
+        if measurement.len() as u64 > MOST {
+            break 'judged Err(format!("`evaluate` {LOUD}"));
         }
         // The evaluation of the owner is the judge: the status 0 and the status 10 are its
         // two judgments, and each other status is no judgment.
@@ -701,12 +727,15 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
     };
     match &judged {
         Ok((outcome, measurement)) => {
-            // The start of the measurement, on one line: `line` shows each control character
-            // as a code. Thus what `evaluate` printed cannot start a line of zerotrust.
+            // The start of the measurement, on one line and with no change: `line` shows each
+            // control character as a code. Thus what `evaluate` printed cannot start a line
+            // of zerotrust.
             let start = String::from_utf8_lossy(&measurement[..measurement.len().min(300)]);
             let more = if measurement.len() > 300 { " ..." } else { "" };
-            let bytes = measurement.len();
-            line(format!("Measurement: {bytes} bytes. {}{more}", start.trim_end()).trim_end());
+            match measurement.len() {
+                0 => line("Measurement: 0 bytes."),
+                bytes => line(&format!("Measurement: {bytes} bytes. {start}{more}")),
+            }
             line(&format!("Outcome: {outcome}"));
         }
         Err(cause) => line(&format!("Outcome: INCOMPLETE: {cause}")),
