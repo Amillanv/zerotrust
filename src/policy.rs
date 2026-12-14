@@ -24,13 +24,26 @@ pub struct Rules {
     /// One line for each rule, and for each thing that the section `validate` says. `seal`
     /// shows each line that goes away or comes in.
     pub lines: Vec<String>,
+    /// The section `validate`, if the policy has it.
+    pub validate: Option<Validate>,
+}
+
+/// The section `validate` of a policy: how to judge a submission (SPEC.md, decision 10). Each
+/// list has the order of its keys.
+pub struct Validate {
+    /// `submission` and `outputs`.
+    pub folders: [String; 2],
+    /// `seconds`, `files`, and `bytes`.
+    pub limits: [u64; 3],
+    /// `execute`, `evaluate`, and `stop`.
+    pub commands: [Vec<String>; 3],
 }
 
 /// Gives what a policy says.
 pub fn parse(text: &str) -> Result<Rules, String> {
     let (mut paths, mut lines): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    // The folders and the commands of the section `validate`, in the order of their keys.
-    let (mut folders, mut commands): ([&str; 2], [Vec<&str>; 3]) = Default::default();
+    // The values of the section `validate`, in the order of their keys.
+    let (mut folders, mut limits, mut commands) = ([""; 2], [0; 3], [const { Vec::new() }; 3]);
     // `seen` has each key that is not a path. `below` is the key above the next lines, and
     // `command` is the place of the command that gets the next arguments.
     let (mut seen, mut below, mut command) = (Vec::new(), "", None::<usize>);
@@ -105,7 +118,7 @@ pub fn parse(text: &str) -> Result<Rules, String> {
             (2, "validate", _) => {
                 match (place(&FOLDERS), place(&LIMITS), place(&COMMANDS)) {
                     (Some(at), _, _) if value.ends_with('/') => folders[at] = value,
-                    (_, Some(_), _) if is_limit => {}
+                    (_, Some(at), _) if is_limit => limits[at] = number.unwrap_or_default(),
                     (_, _, Some(at)) if value.is_empty() => command = Some(at),
                     _ => return fail(format!("`{body}` is not a line of `validate`. {SECTION}")),
                 }
@@ -131,6 +144,7 @@ pub fn parse(text: &str) -> Result<Rules, String> {
             "{FILE} protects nothing. Add a path below `protected:`, for example `{example}`."
         ));
     }
+    let mut validate = None;
     if seen.contains(&"validate") {
         let bad = |what: String| Err(format!("{FILE}: the section `validate`: {what}"));
         // A limit that is absent is not "no limit". Thus each key must be there.
@@ -149,10 +163,20 @@ pub fn parse(text: &str) -> Result<Rules, String> {
                 return bad(format!("the folder `{folder}`: {problem}"));
             }
         }
+        let texts = |list: Vec<&str>| list.into_iter().map(String::from).collect();
+        validate = Some(Validate {
+            folders: folders.map(String::from),
+            limits,
+            commands: commands.map(texts),
+        });
     }
     let rule = |path: &String| format!("the rule {path}: immutable");
     let lines = paths.iter().map(rule).chain(lines).collect();
-    Ok(Rules { paths, lines })
+    Ok(Rules {
+        paths,
+        lines,
+        validate,
+    })
 }
 
 /// Says if a text is an argument in the form that `ARGUMENT` gives.

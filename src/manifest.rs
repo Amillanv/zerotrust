@@ -5,6 +5,7 @@ use crate::seal::sha256;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Mutex, mpsc};
 
@@ -106,6 +107,89 @@ pub fn is_folder(path: &Path) -> Result<Option<bool>, String> {
         return Err(format!("`{name}` is not a file and not a folder."));
     }
     Ok(Some(kind.is_dir()))
+}
+
+/// Examines each folder above a path. A link there can move the path out of the project.
+pub fn above(path: &str) -> Result<(), String> {
+    for (end, _) in path.match_indices('/') {
+        is_folder(Path::new(&path[..end]))?;
+    }
+    Ok(())
+}
+
+/// Adds the size of one file to a sum. The sum has 128 bits: a file with no data on the disk
+/// can say that it has 2^54 bytes or more, and a sum with 64 bits can go back to zero.
+fn add(sum: u128, size: u64) -> u128 {
+    sum + u128::from(size)
+}
+
+/// Makes the new folder of the outputs. A folder that is there is an error: a file in it can
+/// be from a different run. The folders above it must be real folders, on the file system
+/// with this number: a link or a mount above the outputs can move them out of the project. A
+/// new folder is on the file system of the folder above it. Thus zerotrust examines that
+/// folder first, and it makes no folder on a different file system.
+pub fn make(folder: &str, device: u64) -> Result<(), String> {
+    above(folder)?;
+    let parent = Path::new(folder).parent();
+    let parent = parent
+        .filter(|parent| *parent != Path::new(""))
+        .unwrap_or(Path::new("."));
+    let name = parent.display();
+    let data = fs::metadata(parent).map_err(|e| format!("cannot read `{name}`: {e}"))?;
+    if data.dev() != device {
+        return Err(format!("`{name}` is on a different file system"));
+    }
+    fs::create_dir(folder).map_err(|e| {
+        format!("cannot make the folder `{folder}/`: {e}. Only `validate` makes the outputs: move an old folder away.")
+    })
+}
+
+/// Examines that each thing in a folder is plain (SPEC.md, "Submission"): a folder, or a file
+/// with one name, on the file system with this number. A file with a second name can change
+/// through that name, and a different file system can be a place that a box made. Gives the
+/// number of the files and the number of their bytes, or says which thing is not plain.
+/// `most` has the highest number of files and of bytes: the count stops at the first file
+/// above one of them. Thus a submission cannot make the count long with very many files.
+pub fn plain(folder: &str, device: u64, most: (u64, u64)) -> Result<(u64, u128), String> {
+    above(folder)?;
+    let read = |e: std::io::Error| format!("cannot read a thing in `{folder}`: {e}");
+    // Gives the size of a file, or `None` for a folder. Each other thing is not plain.
+    let examine = |path: &Path| -> Result<Option<u64>, String> {
+        let (name, data) = (path.display(), fs::symlink_metadata(path).map_err(read)?);
+        if data.dev() != device {
+            return Err(format!("`{name}` is on a different file system"));
+        }
+        if !data.is_dir() && !data.is_file() {
+            return Err(format!("`{name}` is not a file and not a folder"));
+        }
+        if data.is_file() && data.nlink() != 1 {
+            return Err(format!("`{name}` has {} names", data.nlink()));
+        }
+        Ok(data.is_file().then_some(data.len()))
+    };
+    if examine(Path::new(folder))?.is_some() {
+        return Err(format!("`{folder}` is not a folder"));
+    }
+    // One open folder for each level, and no list of the names in a folder. Thus a folder
+    // with very many names does not fill the memory.
+    let (mut files, mut bytes) = (0, 0);
+    let mut open = vec![fs::read_dir(folder).map_err(read)?];
+    while let Some(names) = open.last_mut() {
+        let Some(entry) = names.next() else {
+            open.pop();
+            continue;
+        };
+        let path = entry.map_err(read)?.path();
+        let Some(size) = examine(&path)? else {
+            open.push(fs::read_dir(&path).map_err(read)?);
+            continue;
+        };
+        (files, bytes) = (files + 1, add(bytes, size));
+        if files > most.0 || bytes > u128::from(most.1) {
+            break;
+        }
+    }
+    Ok((files, bytes))
 }
 
 /// Adds each file below a folder. It examines the names in byte order. Thus two runs find the
@@ -294,4 +378,92 @@ fn files(text: &str) -> Result<BTreeMap<&str, (&str, &str)>, String> {
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add, make, plain};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    /// `plain` refuses a thing on a file system with a different number. A test cannot make
+    /// a second file system. Thus this test gives `plain` a number that is not the number of
+    /// the folder.
+    #[test]
+    fn plain_refuses_a_thing_on_a_different_file_system() {
+        // The real path: `plain` refuses a link above the folder.
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let folder = root.join(format!("zerotrust_plain_{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("file"), "data").unwrap();
+        let (name, device) = (
+            folder.to_str().unwrap(),
+            fs::metadata(&folder).unwrap().dev(),
+        );
+        let all = (u64::MAX, u64::MAX);
+        let (good, refused) = (plain(name, device, all), plain(name, device + 1, all));
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(good, Ok((1, 4)));
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.ends_with("is on a different file system"),
+            "{refused}"
+        );
+    }
+
+    /// `plain` stops its count at the first file that is above a limit of files or of bytes.
+    /// Thus a folder with very many files does not take much time, and zerotrust knows that
+    /// the folder is above the limit. With no file above a limit, the count is complete.
+    #[test]
+    fn plain_stops_its_count_at_the_first_file_above_a_limit() {
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let folder = root.join(format!("zerotrust_count_{}", std::process::id()));
+        fs::create_dir_all(folder.join("more")).unwrap();
+        for file in ["a", "b", "c", "more/d", "more/e"] {
+            fs::write(folder.join(file), "data").unwrap();
+        }
+        let (name, device) = (
+            folder.to_str().unwrap(),
+            fs::metadata(&folder).unwrap().dev(),
+        );
+        let counts = [(u64::MAX, u64::MAX), (5, 20), (2, u64::MAX), (u64::MAX, 6)]
+            .map(|most| plain(name, device, most));
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(counts, [Ok((5, 20)), Ok((5, 20)), Ok((3, 12)), Ok((2, 8))]);
+    }
+
+    /// The sizes of files can have a sum above 2^64: a file with no data on the disk can say
+    /// that it has 2^54 bytes or more. The sum does not go back to zero. The test gives `add`
+    /// the sizes: not each file system takes such a file.
+    #[test]
+    fn the_sum_of_sizes_does_not_go_back_to_zero() {
+        // 1024 files of 2^54 bytes have 2^64 bytes. With 64 bits, that sum is 0.
+        let sum = (0..1024).fold(0, |sum, _| add(sum, 1 << 54));
+        assert_eq!(sum, 1u128 << 64);
+        let most = u128::from(u64::MAX);
+        assert_eq!(add(most, u64::MAX), 2 * most);
+    }
+
+    /// `make` makes the new folder of the outputs. A folder that is there is an error. A
+    /// place on a different file system is an error also, and `make` makes no folder there: a
+    /// mount above the outputs can move them out of the project. A test cannot make a second
+    /// file system. Thus this test gives a number that is not the number of the folder.
+    #[test]
+    fn make_refuses_a_folder_that_is_there_and_a_different_file_system() {
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let folder = root.join(format!("zerotrust_make_{}", std::process::id()));
+        let (name, device) = (folder.to_str().unwrap(), fs::metadata(&root).unwrap().dev());
+        let other = make(name, device + 1);
+        let stays = folder.exists();
+        let _ = fs::remove_dir(&folder);
+        let (first, second) = (make(name, device), make(name, device));
+        fs::remove_dir(&folder).unwrap();
+        // zerotrust examines the folder above the new folder, before it makes a thing.
+        let above = format!("`{}` is on a different file system", root.display());
+        assert_eq!(other, Err(above));
+        assert!(!stays);
+        assert_eq!(first, Ok(()));
+        let second = second.unwrap_err();
+        assert!(second.starts_with("cannot make the folder `"), "{second}");
+    }
 }

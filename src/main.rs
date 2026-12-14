@@ -8,8 +8,10 @@ mod seal;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 /// The exit status when zerotrust did not finish its work (SPEC.md, "Verdict": ERROR).
 /// Status 0 is only for checks that ran and passed (SPEC.md, principle 2).
@@ -85,7 +87,8 @@ fn command() -> Result<ExitCode, String> {
         ("seal", Some((anchor, Some(key), None, None))) => seal(anchor, key),
         ("seal", Some((_, None, None, None))) => Err("`seal` needs `--key <key file>`: the owner signs each seal.".into()),
         ("verify", Some((anchor, key, fingerprint, lowest))) => verify(anchor, key, fingerprint, lowest),
-        _ => Err("Use: zerotrust <init | seal | verify | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>]. See SPEC.md.".into()),
+        ("validate", Some((anchor, None, None, None))) => validate(anchor),
+        _ => Err("Use: zerotrust <init | seal | verify | validate | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>]. See SPEC.md.".into()),
     }
 }
 
@@ -407,15 +410,9 @@ fn verify(
     // The signature comes next. If it is not good, the policy and the manifest of the seal
     // are not from the owner: zerotrust does not read them as text, and it does not compare
     // the data with them.
-    let Some((policy, manifest)) = read_seal(&anchor, number, &key)? else {
-        line(&format!(
-            "FAIL seal {number}: the signature is not good for the key of the anchor"
-        ));
-        return Ok(ExitCode::from(FAIL));
+    let Some(sealed) = read_seal(&anchor, number, &key)? else {
+        return bad_signature(number);
     };
-    // `seal` must read the sealed policy and the sealed manifest to show the differences.
-    // Thus a new seal is not possible after one that this program cannot read.
-    let fix = "Get the anchor back from a copy, or make a new anchor.";
     // The owner signed the number of this seal. A number below the lowest expected number
     // shows an old copy of the anchor, or a deleted seal: zerotrust does not compare the data.
     if let Some(lowest) = lowest.filter(|lowest| number < *lowest) {
@@ -424,42 +421,270 @@ fn verify(
         ));
         return Ok(ExitCode::from(FAIL));
     }
-    let as_text = |bytes: Vec<u8>, name: &str| {
-        String::from_utf8(bytes)
-            .map_err(|_| format!("the {name} of seal {number} is not UTF-8 text. {fix}"))
-    };
-    let policy = as_text(policy, "policy")?;
-    let manifest = as_text(manifest, "manifest")?;
+    if compare(number, &sealed, "FAIL")?.is_none() {
+        return Ok(ExitCode::from(FAIL));
+    }
+    line(&format!("PASS seal {number} {found}"));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Prints the FAIL line for a seal with a signature that is not good.
+fn bad_signature(number: u64) -> Result<ExitCode, String> {
+    line(&format!(
+        "FAIL seal {number}: the signature is not good for the key of the anchor"
+    ));
+    Ok(ExitCode::from(FAIL))
+}
+
+/// Compares the project with a seal: the bytes of the policy file, and the protected files
+/// that the sealed policy names. Prints one line for each difference, after `word`. Gives what
+/// the sealed policy says if the project has no difference.
+fn compare(
+    number: u64,
+    sealed: &(Vec<u8>, Vec<u8>),
+    word: &str,
+) -> Result<Option<policy::Rules>, String> {
+    // `seal` must read the sealed policy and the sealed manifest to show the differences.
+    // Thus a new seal is not possible after one that this program cannot read.
+    let fix = "Get the anchor back from a copy, or make a new anchor.";
+    let not_text = |name: &str| format!("the {name} of seal {number} is not UTF-8 text. {fix}");
+    let policy = std::str::from_utf8(&sealed.0).map_err(|_| not_text("policy"))?;
+    let manifest = std::str::from_utf8(&sealed.1).map_err(|_| not_text("manifest"))?;
     // This comes before the first line of output: the line is about the seal, not about
     // the policy file of the project.
-    let rules = policy::parse(&policy).map_err(|_| {
+    let rules = policy::parse(policy).map_err(|_| {
         format!("the policy of seal {number} is not in the form that this program reads. {fix}")
     })?;
-    // An agent can write the policy of the project. Thus `verify` only compares its bytes. The
-    // sealed policy decides which files `verify` examines.
+    // An agent can write the policy of the project. Thus zerotrust only compares its bytes.
+    // The sealed policy decides which files zerotrust examines.
     let name = policy::FILE;
     let difference = match policy_bytes()? {
         Some(bytes) if bytes == policy.as_bytes() => None,
         Some(_) => Some("the policy changed"),
         None => Some("absent"),
     };
-    let mut failed = difference.is_some();
+    let mut same = difference.is_none();
     if let Some(what) = difference {
-        line(&format!("FAIL {name}: {what}"));
+        line(&format!("{word} {name}: {what}"));
     }
     let now = manifest::build(&rules.paths, false)?;
-    for (path, sign, detail) in manifest::differences(&manifest, &now)? {
+    for (path, sign, detail) in manifest::differences(manifest, &now)? {
         let what = match sign {
             '+' => "new file".to_string(),
             '-' => "absent".to_string(),
             _ => format!("changed, {detail}"),
         };
-        line(&format!("FAIL {path}: {what}"));
-        failed = true;
+        line(&format!("{word} {path}: {what}"));
+        same = false;
     }
-    if failed {
+    Ok(same.then_some(rules))
+}
+
+/// Starts one command of the sealed policy as it is (SPEC.md, decision 10): no shell, no
+/// change of an argument, an empty environment, no input, and the project folder as the
+/// working folder. What the command prints goes to no place: a submission cannot write a
+/// line of zerotrust. Gives the exit status, or `None` if the command did not end with a
+/// status in `seconds`. Then zerotrust stops the program that it started. That program can
+/// have a box that lives on: only `stop` can show that no box is alive.
+fn run(command: &[String], seconds: u64) -> Result<Ended, String> {
+    let (program, arguments) = command.split_first().ok_or("a command has no program.")?;
+    // The time to start the program is a part of the limit.
+    let start = Instant::now();
+    let mut child = Command::new(program)
+        .args(arguments)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start `{program}`: {e}."))?;
+    let ended = loop {
+        let Ok(ended) = child.try_wait() else {
+            break Err("has a status that zerotrust cannot read");
+        };
+        if let Some(known) = look(ended, start.elapsed(), seconds) {
+            break known;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The program can run still, and zerotrust stops it. zerotrust does not wait for it: a
+    // program that zerotrust cannot stop must not stop the validation. `stop` must stop its box.
+    if ended.is_err() {
+        let _ = child.kill();
+    }
+    Ok(ended)
+}
+
+/// Judges the submission of the project with the commands of the newest seal (SPEC.md, the
+/// row of Stage 3). This version ends after `execute`, and it makes no certificate.
+fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
+    let anchor = anchor::find(flag)?;
+    // The work folder is the lock of `seal`, and it comes first. Thus the newest seal that
+    // this validation reads stays the newest seal to its end.
+    let new = anchor::begin(&anchor)?;
+    let result = judge(&anchor);
+    // A lock that stays stops each `seal` and each `validate`: the owner must know it.
+    if let Err(e) = fs::remove_dir_all(&new) {
+        line(&format!(
+            "zerotrust cannot remove the lock `{}`: {e}. If that folder is there, delete it before the next `seal` or `validate`.",
+            new.display()
+        ));
+    }
+    result
+}
+
+/// Does the work of `validate` while the anchor has the lock.
+fn judge(anchor: &Path) -> Result<ExitCode, String> {
+    let number = anchor::newest(anchor)?;
+    if number == 0 {
+        return Err("the anchor has no seal. Run `zerotrust seal` first.".into());
+    }
+    let key = anchor_key(anchor)?;
+    let Some(sealed) = read_seal(anchor, number, &key)? else {
+        return bad_signature(number);
+    };
+    // A problem before `execute` starts gives FAIL or ERROR, and no command of the policy runs.
+    let Some(rules) = compare(number, &sealed, "FAIL")? else {
+        return Ok(ExitCode::from(FAIL));
+    };
+    let Some(policy::Validate {
+        folders: [submission, outputs],
+        limits: [seconds, files, bytes],
+        commands: [execute, _, stop],
+    }) = rules.validate
+    else {
+        return Err(format!(
+            "the policy of seal {number} has no section `validate`. Add the section to the policy, and run `zerotrust seal`."
+        ));
+    };
+    let project = fs::metadata(".").map_err(|e| format!("cannot read the project folder: {e}."))?;
+    let plain =
+        |folder: &str, most| manifest::plain(folder.trim_end_matches('/'), project.dev(), most);
+    let submission = std::slice::from_ref(&submission);
+    // The submission has no limit of files and of bytes. The plain check comes before the
+    // hashes: zerotrust reads no file that is not plain.
+    let all = (u64::MAX, u64::MAX);
+    let not_plain = |what: String| {
+        format!(
+            "the submission is not plain: {what}. Each thing in the folder of the submission must be a folder, or a file with one name."
+        )
+    };
+    let before = plain(&submission[0], all).map_err(not_plain)?;
+    let work = manifest::build(submission, true)?;
+    // Examines the submission again, and says if it is as it was before `stop`.
+    let examine = || -> Result<bool, String> {
+        Ok(plain(&submission[0], all)? == before && manifest::build(submission, true)? == work)
+    };
+    // Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10).
+    if run(&stop, seconds)? != Ok(0) {
+        return Err("`stop` did not end with the status 0. No submission ran. Examine the command `stop` of the policy.".into());
+    }
+    // Now no box is alive. A box of an earlier run, or `stop`, can change a file before this
+    // moment. Thus zerotrust examines here what `execute` gets, and makes the outputs here.
+    if compare(number, &sealed, "FAIL")?.is_none() {
         return Ok(ExitCode::from(FAIL));
     }
-    line(&format!("PASS seal {number} {found}"));
-    Ok(ExitCode::SUCCESS)
+    if !examine().map_err(not_plain)? {
+        return Err(
+            "the submission changed while `stop` ran. No submission ran. Run `validate` again."
+                .into(),
+        );
+    }
+    let made = outputs.trim_end_matches('/');
+    manifest::make(made, project.dev())?;
+    let executed = run(&execute, seconds).map_err(|e| {
+        let _ = fs::remove_dir(made);
+        format!("{e} No submission ran.")
+    })?;
+    // After `execute` started, each problem is a cause of INCOMPLETE, and not an ERROR. A cause
+    // has no text from a file: a submission can give a file its name.
+    let checked: Result<(u64, u128), String> = 'checks: {
+        if run(&stop, seconds).unwrap_or(Err("")) != Ok(0) {
+            break 'checks Err("`stop` did not end with the status 0 after `execute`".into());
+        }
+        // zerotrust examines the project and the submission for each status of `execute`. A
+        // check that did not end is not a difference: the cause says which of the two it is.
+        let cause = |same: Result<bool, String>, files: &str| match same {
+            Ok(true) => None,
+            Ok(false) => Some(format!("{files} changed during `execute`")),
+            Err(what) => {
+                line(&format!("~ {what}"));
+                Some(format!("zerotrust cannot examine {files} after `execute`"))
+            }
+        };
+        let agrees = compare(number, &sealed, "~").map(|rules| rules.is_some());
+        if let Some(cause) = cause(agrees, "the policy or a protected file") {
+            break 'checks Err(cause);
+        }
+        if let Some(cause) = cause(examine(), "the submission") {
+            break 'checks Err(cause);
+        }
+        match executed {
+            Ok(0) => {}
+            Ok(status) => break 'checks Err(format!("`execute` had the status {status}")),
+            Err(why) => break 'checks Err(format!("`execute` {why}")),
+        }
+        // The count of the outputs stops at the first file above a limit.
+        match plain(&outputs, (files, bytes)) {
+            Err(what) => {
+                line(&format!("~ {what}"));
+                Err("a thing in the outputs is not plain".into())
+            }
+            Ok((n, b)) if n > files || b > u128::from(bytes) => Err(format!(
+                "the outputs are above a limit: `files: {files}`, `bytes: {bytes}`"
+            )),
+            Ok(counts) => Ok(counts),
+        }
+    };
+    match checked {
+        Ok((n, b)) => line(&format!(
+            "Submission files: {}. Output files: {n}, {b} bytes.",
+            before.0
+        )),
+        Err(cause) => line(&format!("INCOMPLETE: {cause}")),
+    }
+    Err("zerotrust made no certificate: this version of `validate` ends after `execute`.".into())
+}
+
+/// How a command ended: its status, or why zerotrust has no status.
+type Ended = Result<i32, &'static str>;
+const LATE: &str = "did not end in the limit `seconds`";
+const SIGNAL: &str = "ended with no status: a signal stopped it";
+
+/// Says what zerotrust knows after one look at a command: how it ended, or `None` if
+/// zerotrust must look again. The limit comes first: zerotrust counts only an end that it
+/// saw in the limit.
+fn look(ended: Option<ExitStatus>, elapsed: Duration, seconds: u64) -> Option<Ended> {
+    if elapsed >= Duration::from_secs(seconds) {
+        return Some(Err(LATE));
+    }
+    ended.map(|status| status.code().ok_or(SIGNAL))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LATE, SIGNAL, look};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use std::time::Duration;
+
+    /// The limit comes before the status: an end that zerotrust sees at the limit, or after
+    /// it, does not count. A test cannot make a command end at an exact time. Thus this test
+    /// gives `look` the times. A signal is not the time limit: the two have different causes.
+    #[test]
+    fn an_end_counts_only_if_zerotrust_sees_it_before_the_limit() {
+        let exited = Some(ExitStatus::from_raw(3 << 8));
+        let before = Duration::from_millis(1999);
+        let (at, after) = (Duration::from_secs(2), Duration::from_millis(2001));
+        assert_eq!(look(exited, before, 2), Some(Ok(3)));
+        assert_eq!(look(exited, at, 2), Some(Err(LATE)));
+        assert_eq!(look(exited, after, 2), Some(Err(LATE)));
+        // The signal 9 stopped this command: it has no status.
+        let stopped = Some(ExitStatus::from_raw(9));
+        assert_eq!(look(stopped, before, 2), Some(Err(SIGNAL)));
+        assert_ne!(LATE, SIGNAL);
+        // For a command that runs, zerotrust looks again before the limit, and not after it.
+        assert_eq!(look(None, before, 2), None);
+        assert_eq!(look(None, at, 2), Some(Err(LATE)));
+    }
 }

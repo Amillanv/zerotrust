@@ -101,7 +101,7 @@ pub fn begin(anchor: &Path) -> Result<PathBuf, String> {
     let new = anchor.join("new");
     // `create_dir` fails if the folder is there. Thus only one `seal` writes at a time. The
     // folder is not in `seals`. Thus a `seal` that did not end does not stop `verify`.
-    let fix = "If no other `seal` runs now, delete that folder.";
+    let fix = "If no other `seal` or `validate` runs now, delete that folder.";
     fs::create_dir(&new).map_err(|e| format!("cannot make `{}`: {e}. {fix}", new.display()))?;
     Ok(new)
 }
