@@ -483,41 +483,38 @@ fn compare(
 /// Starts one command of the sealed policy as it is (SPEC.md, decision 10): no shell, no
 /// change of an argument, an empty environment, no input, and the project folder as the
 /// working folder. What the command prints goes to no place: a submission cannot write a
-/// line of zerotrust. Only `evaluate` has an `output`: an open file that gets what it prints.
-/// zerotrust reads the size of that file at each look, and thus it needs no second thread to
-/// keep a pipe empty. Gives how the command ended. If it did not end in `seconds`, zerotrust
-/// stops the program that it started. That program can have a box that lives on: only `stop`
-/// can show that no box is alive.
-fn run(command: &[String], seconds: u64, output: Option<&fs::File>) -> Result<Ended, String> {
+/// line of zerotrust. Only `evaluate` has `printed`: its output is a pipe, and a second
+/// thread reads the pipe into the memory of zerotrust. Thus a command writes no byte into the
+/// anchor, and it cannot change a byte that it printed. Such a command ends when its program
+/// ended and its output ended: then no program can print more. Gives how the command
+/// ended. If it did not end in `seconds`, zerotrust stops the program that it started. That
+/// program can have a box that lives on: only `stop` can show that no box is alive.
+fn run(command: &[String], seconds: u64, printed: Option<&mut Vec<u8>>) -> Result<Ended, String> {
     let (program, arguments) = command.split_first().ok_or("a command has no program.")?;
-    let printed = match output {
-        Some(file) => file
-            .try_clone()
-            .map(Stdio::from)
-            .map_err(|e| format!("cannot give `{program}` the file for its output: {e}."))?,
-        None => Stdio::null(),
-    };
+    let keep = printed.is_some();
     // The time to start the program is a part of the limit.
     let start = Instant::now();
     let mut child = Command::new(program)
         .args(arguments)
         .env_clear()
         .stdin(Stdio::null())
-        .stdout(printed)
+        .stdout(if keep { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start `{program}`: {e}."))?;
+    // A second thread reads the pipe to its end. A command with no pipe printed no byte.
+    let pipe = child.stdout.take();
+    let mut reader = pipe.map(|mut pipe| std::thread::spawn(move || capture(&mut pipe)));
+    let mut all = reader.is_none().then(|| Ok(Vec::new()));
     let ended = loop {
-        // The state of the command: its end, and the number of bytes that it printed. A state
-        // that zerotrust cannot read is not a size of 0: the command has no good end.
-        let size = |file: &fs::File| file.metadata().map(|data| data.len());
-        let state = child
-            .try_wait()
-            .and_then(|ended| Ok((ended, output.map_or(Ok(0), size)?)));
-        let Ok((ended, printed)) = state else {
+        if let Some(thread) = reader.take_if(|thread| thread.is_finished()) {
+            all = Some(thread.join().unwrap_or(Err(UNREAD)));
+        }
+        // A state that zerotrust cannot read is not an end: the command has no good end.
+        let Ok(ended) = child.try_wait() else {
             break Err("has a state that zerotrust cannot read");
         };
-        if let Some(known) = look(ended, start.elapsed(), seconds, printed) {
+        if let Some(known) = look(ended, start.elapsed(), seconds, all.as_ref()) {
             break known;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -526,6 +523,9 @@ fn run(command: &[String], seconds: u64, output: Option<&fs::File>) -> Result<En
     // program that zerotrust cannot stop must not stop the validation. `stop` must stop its box.
     if ended.is_err() {
         let _ = child.kill();
+    }
+    if let (Some(printed), Some(Ok(all))) = (printed, all) {
+        *printed = all;
     }
     Ok(ended)
 }
@@ -537,9 +537,16 @@ fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
     // The work folder is the lock of `seal`, and it comes first. Thus the newest seal that
     // this validation reads stays the newest seal to its end.
     let new = anchor::begin(&anchor)?;
-    let result = judge(&anchor, &new);
+    // zerotrust has the lock while the folder at that path is the folder that it made. It
+    // keeps that folder open: thus the disk gives its number to no other folder. A different
+    // folder there is the lock of a different command, and zerotrust does not remove it.
+    let lock = fs::File::open(&new);
+    let number = |data: Option<fs::Metadata>| data.map(|data| (data.dev(), data.ino()));
+    let made = || number(lock.as_ref().ok().and_then(|lock| lock.metadata().ok()));
+    let held = || made().is_some() && made() == number(fs::symlink_metadata(&new).ok());
+    let result = judge(&anchor, &held);
     // A lock that stays stops each `seal` and each `validate`: the owner must know it.
-    if let Err(e) = fs::remove_dir_all(&new) {
+    if let Some(Err(e)) = held().then(|| fs::remove_dir_all(&new)) {
         line(&format!(
             "zerotrust cannot remove the lock `{}`: {e}. If that folder is there, delete it before the next `seal` or `validate`.",
             new.display()
@@ -551,8 +558,9 @@ fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
 /// What zerotrust saw in a folder: the number of its files and bytes, and its manifest.
 type Seen = ((u64, u128), String);
 
-/// Does the work of `validate` while the anchor has the lock. `new` is the work folder.
-fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
+/// Does the work of `validate` while the anchor has the lock. `held` says if zerotrust has
+/// the lock still.
+fn judge(anchor: &Path, held: &dyn Fn() -> bool) -> Result<ExitCode, String> {
     let number = anchor::newest(anchor)?;
     if number == 0 {
         return Err("the anchor has no seal. Run `zerotrust seal` first.".into());
@@ -642,6 +650,10 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
                     "`stop` did not end with the status 0 after `{command}`"
                 ));
             }
+            // With no lock, a different command can add a seal: zerotrust gives no judgment.
+            if !held() {
+                return Some(format!("zerotrust has no lock after `{command}`"));
+            }
             let agrees = compare(number, &sealed, "~").map(|rules| rules.is_some());
             cause(agrees, "the policy or a protected file", command)
                 .or_else(|| cause(same(&submission, &work), "the submission", command))
@@ -677,17 +689,10 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
         if let Some(cause) = cause(seen, "the outputs", "execute") {
             break 'judged Err(cause);
         }
-        // `evaluate` prints the measurement into a new file in the work folder of the anchor.
-        // zerotrust keeps one handle of the file for its size, and a second one to read it: a
-        // different file at that path is not the measurement.
-        let path = new.join("output");
-        let capture = fs::File::create_new(&path)
-            .and_then(|printed| Ok((printed, fs::File::open(&path)?)))
-            .map_err(|e| format!("cannot make `{}`: {e}.", path.display()));
-        let evaluated = match &capture {
-            Ok((printed, _)) => run(&evaluate, seconds, Some(printed)),
-            Err(what) => Err(what.clone()),
-        };
+        // What `evaluate` printed is the measurement. zerotrust has all of it when `evaluate`
+        // ended, before `stop`: no program can print more.
+        let mut measurement = Vec::new();
+        let evaluated = run(&evaluate, seconds, Some(&mut measurement));
         if let Some(cause) = after("evaluate") {
             break 'judged Err(cause);
         }
@@ -695,43 +700,27 @@ fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
         if let Some(cause) = cause(unchanged, "the outputs", "evaluate") {
             break 'judged Err(cause);
         }
-        let status = match evaluated {
-            Ok(Ok(status)) => status,
-            Ok(Err(why)) => break 'judged Err(format!("`evaluate` {why}")),
-            Err(what) => {
-                line(&format!("~ {what}"));
-                break 'judged Err("zerotrust cannot start `evaluate`".into());
-            }
-        };
-        // Now no box is alive, and no program writes the file. zerotrust reads all of it. One
-        // byte above the limit shows a measurement that is too long: zerotrust does not use
-        // a part of a measurement.
-        let mut measurement = Vec::new();
-        let read = capture.and_then(|(_, file)| {
-            let read = file.take(MOST + 1).read_to_end(&mut measurement);
-            read.map_err(|e| e.to_string())
-        });
-        if read.is_err() {
-            break 'judged Err("zerotrust cannot read what `evaluate` printed".into());
-        }
-        if measurement.len() as u64 > MOST {
-            break 'judged Err(format!("`evaluate` {LOUD}"));
-        }
         // The evaluation of the owner is the judge: the status 0 and the status 10 are its
         // two judgments, and each other status is no judgment.
-        match status {
-            0 => Ok(("ACCEPTED", measurement)),
-            10 => Ok(("REJECTED", measurement)),
-            _ => Err(format!("`evaluate` had the status {status}")),
+        match evaluated {
+            Ok(Ok(0)) => Ok(("ACCEPTED", measurement)),
+            Ok(Ok(10)) => Ok(("REJECTED", measurement)),
+            Ok(Ok(status)) => Err(format!("`evaluate` had the status {status}")),
+            Ok(Err(why)) => Err(format!("`evaluate` {why}")),
+            Err(what) => {
+                line(&format!("~ {what}"));
+                Err("zerotrust cannot start `evaluate`".into())
+            }
         }
     };
     match &judged {
         Ok((outcome, measurement)) => {
-            // The start of the measurement, on one line and with no change: `line` shows each
-            // control character as a code. Thus what `evaluate` printed cannot start a line
-            // of zerotrust.
-            let start = String::from_utf8_lossy(&measurement[..measurement.len().min(300)]);
-            let more = if measurement.len() > 300 { " ..." } else { "" };
+            // The first 300 characters of the measurement, on one line and with no change:
+            // `line` shows each control character as a code. Thus what `evaluate` printed
+            // cannot start a line of zerotrust.
+            let text = String::from_utf8_lossy(measurement);
+            let start: String = text.chars().take(300).collect();
+            let more = text.chars().nth(300).map_or("", |_| " ...");
             match measurement.len() {
                 0 => line("Measurement: 0 bytes."),
                 bytes => line(&format!("Measurement: {bytes} bytes. {start}{more}")),
@@ -751,25 +740,48 @@ type Ended = Result<i32, &'static str>;
 const LATE: &str = "did not end in the limit `seconds`";
 const SIGNAL: &str = "ended with no status: a signal stopped it";
 const LOUD: &str = "printed more than 1048576 bytes";
+const UNREAD: &str = "printed what zerotrust cannot read";
 /// The most bytes that `evaluate` can print: a measurement has this limit.
 const MOST: u64 = 1 << 20;
 
+/// What a command printed to the end of its output, or why zerotrust does not have it.
+type Printed = Result<Vec<u8>, &'static str>;
+
+/// Reads what a command prints, to the end of its output. One byte above the limit shows a
+/// measurement that is too long: zerotrust reads no more. It does not use a part of a
+/// measurement: an output that is too long, or that zerotrust cannot read, gives no bytes.
+fn capture(output: &mut dyn Read) -> Printed {
+    let mut printed = Vec::new();
+    match output.take(MOST + 1).read_to_end(&mut printed) {
+        Ok(_) if printed.len() as u64 > MOST => Err(LOUD),
+        Ok(_) => Ok(printed),
+        Err(_) => Err(UNREAD),
+    }
+}
+
 /// Says what zerotrust knows after one look at a command: how it ended, or `None` if
 /// zerotrust must look again. The limit comes first: zerotrust counts only an end that it
-/// saw in the limit. `printed` is the number of bytes that the command printed.
-fn look(ended: Option<ExitStatus>, elapsed: Duration, seconds: u64, printed: u64) -> Option<Ended> {
+/// saw in the limit. `printed` is what the command printed, if its output ended. A
+/// command has no end before that, and an output that is not good comes before a status.
+fn look(
+    ended: Option<ExitStatus>,
+    elapsed: Duration,
+    seconds: u64,
+    printed: Option<&Printed>,
+) -> Option<Ended> {
     if elapsed >= Duration::from_secs(seconds) {
         return Some(Err(LATE));
     }
-    if printed > MOST {
-        return Some(Err(LOUD));
+    match printed? {
+        Err(why) => Some(Err(why)),
+        Ok(_) => ended.map(|status| status.code().ok_or(SIGNAL)),
     }
-    ended.map(|status| status.code().ok_or(SIGNAL))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LATE, LOUD, MOST, SIGNAL, look};
+    use super::{LATE, LOUD, MOST, Printed, SIGNAL, UNREAD, capture, look};
+    use std::io::Read;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
     use std::time::Duration;
@@ -779,30 +791,80 @@ mod tests {
     /// gives `look` the times. A signal is not the time limit: the two have different causes.
     #[test]
     fn an_end_counts_only_if_zerotrust_sees_it_before_the_limit() {
+        let none: Printed = Ok(Vec::new());
         let exited = Some(ExitStatus::from_raw(3 << 8));
         let before = Duration::from_millis(1999);
         let (at, after) = (Duration::from_secs(2), Duration::from_millis(2001));
-        assert_eq!(look(exited, before, 2, 0), Some(Ok(3)));
-        assert_eq!(look(exited, at, 2, 0), Some(Err(LATE)));
-        assert_eq!(look(exited, after, 2, 0), Some(Err(LATE)));
+        assert_eq!(look(exited, before, 2, Some(&none)), Some(Ok(3)));
+        assert_eq!(look(exited, at, 2, Some(&none)), Some(Err(LATE)));
+        assert_eq!(look(exited, after, 2, Some(&none)), Some(Err(LATE)));
         // The signal 9 stopped this command: it has no status.
         let stopped = Some(ExitStatus::from_raw(9));
-        assert_eq!(look(stopped, before, 2, 0), Some(Err(SIGNAL)));
+        assert_eq!(look(stopped, before, 2, Some(&none)), Some(Err(SIGNAL)));
         assert_ne!(LATE, SIGNAL);
         // For a command that runs, zerotrust looks again before the limit, and not after it.
-        assert_eq!(look(None, before, 2, 0), None);
-        assert_eq!(look(None, at, 2, 0), Some(Err(LATE)));
+        assert_eq!(look(None, before, 2, Some(&none)), None);
+        assert_eq!(look(None, at, 2, Some(&none)), Some(Err(LATE)));
     }
 
-    /// A command that printed more than the limit of a measurement has no good end: its status
-    /// does not count, and zerotrust does not look again. The number at the limit is good.
+    /// A command ends when its program ended and its output ended. Before that end,
+    /// zerotrust looks again, also after the program gave a status: a different program can
+    /// print more. At the limit, the command is late. An output that is not good gives no
+    /// good end: its cause comes before the status, and zerotrust does not look again.
     #[test]
-    fn a_command_that_printed_too_much_has_no_good_end() {
+    fn a_command_has_no_end_before_the_end_of_its_output() {
         let (exited, before) = (Some(ExitStatus::from_raw(0)), Duration::from_millis(1999));
-        assert_eq!(look(exited, before, 2, MOST), Some(Ok(0)));
-        assert_eq!(look(exited, before, 2, MOST + 1), Some(Err(LOUD)));
-        assert_eq!(look(None, before, 2, MOST), None);
-        assert_eq!(look(None, before, 2, MOST + 1), Some(Err(LOUD)));
+        assert_eq!(look(exited, before, 2, None), None);
+        assert_eq!(
+            look(exited, Duration::from_secs(2), 2, None),
+            Some(Err(LATE))
+        );
+        let printed: Printed = Ok(b"score 1\n".to_vec());
+        assert_eq!(look(exited, before, 2, Some(&printed)), Some(Ok(0)));
+        assert_eq!(look(None, before, 2, Some(&printed)), None);
+        for why in [LOUD, UNREAD] {
+            assert_eq!(look(exited, before, 2, Some(&Err(why))), Some(Err(why)));
+            assert_eq!(look(None, before, 2, Some(&Err(why))), Some(Err(why)));
+        }
+    }
+
+    /// An output that gives the byte `y` this number of times, and then an error. It counts
+    /// the bytes that it gave.
+    struct Broken(u64, u64);
+
+    impl Read for Broken {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            if self.1 >= self.0 {
+                return Err(std::io::Error::other("the output is broken"));
+            }
+            let count = (bytes.len() as u64).min(self.0 - self.1) as usize;
+            bytes[..count].fill(b'y');
+            self.1 += count as u64;
+            Ok(count)
+        }
+    }
+
+    /// `capture` gives all that a command printed, or no byte. The number of bytes at the
+    /// limit is good. One byte more is too many, and `capture` reads no byte after it: an
+    /// output with no end does not stop zerotrust. An output that gives an error after its
+    /// first bytes gives the error, and not those bytes: zerotrust does not use a part of a
+    /// measurement.
+    #[test]
+    fn capture_gives_all_that_a_command_printed_or_no_byte() {
+        assert_eq!(capture(&mut &b"score 1\n"[..]), Ok(b"score 1\n".to_vec()));
+        assert_eq!(capture(&mut std::io::empty()), Ok(Vec::new()));
         assert_eq!(MOST, 1048576);
+        let at = vec![b'y'; 1048576];
+        assert_eq!(capture(&mut &at[..]), Ok(at.clone()));
+        let above = [&at[..], b"y"].concat();
+        assert_eq!(capture(&mut &above[..]), Err(LOUD));
+        // This output has 4 MiB before its error: `capture` stops at one byte above 1 MiB.
+        let mut long = Broken(4 << 20, 0);
+        assert_eq!(capture(&mut long), Err(LOUD));
+        assert_eq!(long.1, 1048577);
+        let mut broken = Broken(5, 0);
+        assert_eq!(capture(&mut broken), Err(UNREAD));
+        assert_eq!(broken.1, 5);
+        assert_ne!(LOUD, UNREAD);
     }
 }

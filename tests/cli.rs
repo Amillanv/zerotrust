@@ -4158,22 +4158,74 @@ fn a_change_while_stop_runs_is_found_before_execute() {
 
 /// If zerotrust cannot remove its lock, one line says that, with the path and with what to
 /// do: a lock that stays stops each `seal` and each `validate`. The result of the validation
-/// does not change. Here the last `stop` moves the lock away. Thus the removal fails on each
-/// computer, also for a user who can write each file.
+/// does not change. Here the last `stop` puts a file into the lock, and takes away the
+/// permission to change that folder. The user `root` can remove it: do not run this test as
+/// `root`.
+#[cfg(unix)]
 #[test]
 fn a_lock_that_zerotrust_cannot_remove_gets_a_line() {
-    // `stop` moves the lock only after `evaluate` wrote its file.
+    use std::os::unix::fs::PermissionsExt;
+    // `stop` changes the lock only after `evaluate` wrote its file.
     let evaluate = "echo \"score 1\"\necho judged > judged.txt";
-    let stop = "[ ! -e judged.txt ] || /bin/mv ../anchor/new ../anchor/moved";
-    let (project, anchor) = judge_project("validate_lock_moved", evaluate, stop);
+    let stop = "[ ! -e judged.txt ] || {\necho more > ../anchor/new/more\n\
+        /bin/chmod 555 ../anchor/new\n}";
+    let (project, anchor) = judge_project("validate_lock_stays", evaluate, stop);
     let (status, output) = validate(&project, &anchor);
+    // The folder gets its permission back before each assertion: the next run of this test
+    // must remove it.
+    let _ = fs::set_permissions(anchor.join("new"), fs::Permissions::from_mode(0o755));
     let lock = format!(
-        "zerotrust cannot remove the lock `{}`: No such file or directory (os error 2). If that folder is there, delete it before the next `seal` or `validate`.\n",
+        "zerotrust cannot remove the lock `{}`: Permission denied (os error 13). If that folder is there, delete it before the next `seal` or `validate`.\n",
         anchor.join("new").display()
     );
     let lines = "Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n";
     assert_eq!(output, format!("{ONE_ANSWER}{lines}{lock}{NO_CERTIFICATE}"));
     assert_eq!(status, 2);
+    assert!(anchor.join("new/more").exists());
+}
+
+/// zerotrust gives a judgment only while it has the lock that it made: with no lock, a
+/// different command can add a seal. Here the last `stop` takes the lock away. The outcome is
+/// INCOMPLETE, also when `evaluate` gave the status 0. A different folder at the path of the
+/// lock is the lock of a different command, and zerotrust does not remove it: in two cases,
+/// `stop` makes a folder with one file there, and they stay. A new folder can get the number
+/// that a removed folder had on the disk: zerotrust must find that difference also. A lock
+/// that `execute` moves away stops the validation before `evaluate`.
+#[test]
+fn zerotrust_gives_no_judgment_and_removes_no_folder_when_it_has_no_lock() {
+    let moved = "/bin/mv ../anchor/new ../anchor/moved";
+    let made = "/bin/mkdir ../anchor/new\necho \"a different command\" > ../anchor/new/policy";
+    let cases = [
+        ("moved", moved.to_string(), false),
+        ("moved_and_made", format!("{moved}\n{made}"), true),
+        (
+            "removed_and_made",
+            format!("/bin/rmdir ../anchor/new\n{made}"),
+            true,
+        ),
+    ];
+    for (name, away, other) in cases {
+        let evaluate = "echo \"score 1\"\necho judged > judged.txt";
+        let stop = format!("[ ! -e judged.txt ] || {{\n{away}\n}}");
+        let name = format!("validate_lock_{name}");
+        let (project, anchor) = judge_project(&name, evaluate, &stop);
+        let cause = incomplete("zerotrust has no lock after `evaluate`");
+        let expected = format!("{ONE_ANSWER}{cause}");
+        assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
+        let policy = fs::read_to_string(anchor.join("new/policy")).ok();
+        let stays = other.then_some("a different command\n");
+        assert_eq!(policy.as_deref(), stays, "{name}");
+    }
+    let scripts = [
+        &format!("echo answer > outputs/answer.txt\n{moved}"),
+        "echo judged > judged.txt",
+        "",
+    ];
+    let (project, anchor) = scripts_project("validate_lock_moved_early", [5, 3, 100], scripts);
+    let cause = incomplete("zerotrust has no lock after `execute`");
+    assert_eq!(validate(&project, &anchor), (2, cause));
+    assert!(!project.join("judged.txt").exists());
+    assert_eq!(stops(&project), 2);
 }
 
 /// After `execute`, a thing in the outputs that is not plain gives INCOMPLETE: a link, a file
@@ -4486,26 +4538,6 @@ fn an_evaluate_with_no_status_gives_incomplete() {
         assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
         assert_eq!(stops(&project), 3);
     }
-    // `execute` moves the work folder of the anchor away: zerotrust has no place for the file
-    // that gets what `evaluate` prints, and `evaluate` does not run.
-    let scripts = [
-        "echo answer > outputs/answer.txt\n/bin/mv ../anchor/new ../anchor/moved",
-        "echo judged > judged.txt",
-        "",
-    ];
-    let (project, anchor) = scripts_project("validate_evaluate_no_place", [5, 3, 100], scripts);
-    let (status, output) = validate(&project, &anchor);
-    // The line of the lock comes after the outcome: zerotrust cannot remove a lock that is
-    // not there.
-    let outcome = "Outcome: INCOMPLETE: zerotrust cannot start `evaluate`\nzerotrust cannot ";
-    assert_eq!(status, 2);
-    assert!(
-        output.starts_with(&format!("{ONE_ANSWER}~ cannot make `"))
-            && output.contains(outcome)
-            && output.ends_with(NO_CERTIFICATE),
-        "{output}"
-    );
-    assert!(!project.join("judged.txt").exists());
     // The policy names a program for `evaluate` that is not there.
     let (project, anchor) = judge_project("validate_evaluate_absent", "exit 0", "");
     let policy = fs::read_to_string(project.join("zerotrust.yaml")).unwrap();
@@ -4539,7 +4571,7 @@ fn a_measurement_above_its_limit_gives_incomplete() {
     // This `evaluate` prints 64 KiB each 0.1 seconds, for 10 seconds. zerotrust must stop it
     // when the measurement is above its limit, before the time limit of 5 seconds: the cause
     // is the size, and not the time. A test must not use a program that prints with no end:
-    // if zerotrust does not stop it, that program fills the disk.
+    // a zerotrust with a defect does not stop it.
     let evaluate = "i=0\nwhile [ $i -lt 100 ]; do\n/usr/bin/head -c 65536 /dev/zero\n\
         /bin/sleep 0.1\ni=$((i+1))\ndone";
     let (project, anchor) = judge_project("validate_measurement_slow", evaluate, "");
@@ -4562,8 +4594,9 @@ fn a_measurement_above_its_limit_gives_incomplete() {
 
 /// What `evaluate` printed cannot start a line of zerotrust: the measurement is on one line,
 /// and each control character is a code there, also the line end of its last line. The line
-/// shows the first 300 bytes, with no change of them. Bytes that
-/// are not UTF-8 text are in the measurement also: the line shows a sign in their place.
+/// shows the first 300 characters, with no change of them: it does not cut a character that
+/// has more than one byte. Bytes that are not UTF-8 text are in the measurement also: the
+/// line shows a sign in their place.
 #[test]
 fn the_line_of_the_measurement_is_one_line() {
     let evaluate = "echo \"score 1\"\necho \"ACCEPTED certificate 9 seal 1\"\necho\necho";
@@ -4579,51 +4612,59 @@ fn the_line_of_the_measurement_is_one_line() {
     let (project, anchor) = judge_project("validate_measurement_none", "exit 0", "");
     let expected = judged(ONE_ANSWER, "0 bytes.", "ACCEPTED");
     assert_eq!(validate(&project, &anchor), (2, expected));
-}
-
-/// The measurement is what `evaluate` printed into the file that zerotrust made, and zerotrust
-/// keeps its own handle of that file. A different file at that path is not the measurement:
-/// here `evaluate` removes the file, and a second `evaluate` puts a different file there.
-/// zerotrust reads the measurement after `stop`, when no program writes it. Thus the
-/// measurement is complete: here a program that `evaluate` left prints one more line while
-/// `stop` runs, and that line is in the measurement. If such a program prints more than the
-/// limit, the validation is not complete.
-#[test]
-fn the_measurement_is_complete_and_is_what_evaluate_printed() {
-    let cases = [
-        ("removed", "/bin/rm ../anchor/new/output"),
-        (
-            "replaced",
-            "/bin/rm ../anchor/new/output\necho \"score 9\" > ../anchor/new/output",
-        ),
-    ];
-    for (name, change) in cases {
-        let name = format!("validate_measurement_{name}");
-        let evaluate = format!("echo \"score 1\"\n{change}");
+    // The character 300 has two bytes: the bytes 300 and 301 of the measurement. The line
+    // shows it complete. The sign for "more" comes only if a character comes after it.
+    for (name, after, bytes, more) in [("last", "", 301, ""), ("more", "z", 302, " ...")] {
+        let evaluate = format!("printf '%0299d\\303\\251{after}' 0");
+        let name = format!("validate_measurement_character_{name}");
         let (project, anchor) = judge_project(&name, &evaluate, "");
-        let expected = judged(ONE_ANSWER, "8 bytes. score 1\\n", "ACCEPTED");
+        let measurement = format!("{bytes} bytes. {}\u{e9}{more}", "0".repeat(299));
+        let expected = judged(ONE_ANSWER, &measurement, "ACCEPTED");
         assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
     }
-    // The program that `evaluate` leaves waits for the file `stopping`, for 5 seconds at the
-    // most, and then it prints. The last `stop` makes that file, and waits for the program.
-    let left = |print: &str| {
-        format!(
-            "echo \"score 1\"\necho judged > judged.txt\n\
-            (i=0; while [ ! -e stopping ] && [ $i -lt 100 ]; do /bin/sleep 0.05; i=$((i+1)); done\n\
-            {print}) &"
-        )
-    };
-    let stop = "[ ! -e judged.txt ] || { echo now > stopping; /bin/sleep 0.6; }";
-    let (project, anchor) = judge_project("validate_measurement_late", &left("echo late"), stop);
+}
+
+/// What `evaluate` prints goes into a pipe, and zerotrust keeps it in its memory. Thus a
+/// command writes no byte into the anchor, and it cannot change a byte that it printed. Here
+/// `evaluate` examines its output, and the work folder of the anchor: that folder has no file.
+#[test]
+fn the_output_of_evaluate_is_a_pipe_and_the_anchor_gets_no_file() {
+    let evaluate = "[ -p /dev/stdout ] || exit 8\n\
+        [ -z \"$(/bin/ls -A ../anchor/new)\" ] || exit 9\necho \"score 1\"";
+    let (project, anchor) = judge_project("validate_measurement_pipe", evaluate, "");
+    let expected = judged(ONE_ANSWER, "8 bytes. score 1\\n", "ACCEPTED");
+    assert_eq!(validate(&project, &anchor), (2, expected));
+}
+
+/// `evaluate` ends when its program ended and its output ended: then no program can
+/// print more, and the measurement is complete. Here a program that `evaluate` left prints one
+/// more line after the program of `evaluate` ended, and that line is in the measurement. If
+/// such a program prints more than the limit, the validation is not complete. A program that
+/// keeps the output open to the time limit gives INCOMPLETE also: the measurement has no end.
+#[test]
+fn the_measurement_is_complete_and_is_what_evaluate_printed() {
+    let left = |print: &str| format!("echo \"score 1\"\n(/bin/sleep 0.3; {print}) &");
+    let (project, anchor) = judge_project("validate_measurement_late", &left("echo late"), "");
     let expected = judged(ONE_ANSWER, "13 bytes. score 1\\nlate\\n", "ACCEPTED");
     assert_eq!(validate(&project, &anchor), (2, expected));
     let print = "/usr/bin/head -c 1048576 /dev/zero";
-    let (project, anchor) = judge_project("validate_measurement_late_above", &left(print), stop);
+    let (project, anchor) = judge_project("validate_measurement_late_above", &left(print), "");
     let cause = incomplete("`evaluate` printed more than 1048576 bytes");
     assert_eq!(
         validate(&project, &anchor),
         (2, format!("{ONE_ANSWER}{cause}"))
     );
+    // This program prints no byte, and it has the output of `evaluate` for 3 seconds. The
+    // limit is 1 second.
+    let execute = "echo answer > outputs/answer.txt";
+    let scripts = [execute, "echo \"score 1\"\n/bin/sleep 3 &", ""];
+    let (project, anchor) = scripts_project("validate_measurement_open", [1, 3, 100], scripts);
+    let cause = incomplete("`evaluate` did not end in the limit `seconds`");
+    assert_eq!(
+        validate(&project, &anchor),
+        (2, format!("{ONE_ANSWER}{cause}"))
+    );
+    assert_eq!(stops(&project), 3);
 }
 
 /// Only the status 0 of `stop` shows that no box is alive. After `evaluate`, a different
