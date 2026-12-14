@@ -7,7 +7,7 @@ mod seal;
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -483,18 +483,26 @@ fn compare(
 /// Starts one command of the sealed policy as it is (SPEC.md, decision 10): no shell, no
 /// change of an argument, an empty environment, no input, and the project folder as the
 /// working folder. What the command prints goes to no place: a submission cannot write a
-/// line of zerotrust. Gives the exit status, or `None` if the command did not end with a
-/// status in `seconds`. Then zerotrust stops the program that it started. That program can
-/// have a box that lives on: only `stop` can show that no box is alive.
-fn run(command: &[String], seconds: u64) -> Result<Ended, String> {
+/// line of zerotrust. Only `evaluate` has an `output`: a new file that gets what it prints.
+/// zerotrust reads the size of that file at each look, and thus it needs no second thread to
+/// keep a pipe empty. Gives how the command ended. If it did not end in `seconds`, zerotrust
+/// stops the program that it started. That program can have a box that lives on: only `stop`
+/// can show that no box is alive.
+fn run(command: &[String], seconds: u64, output: Option<&Path>) -> Result<Ended, String> {
     let (program, arguments) = command.split_first().ok_or("a command has no program.")?;
+    let printed = match output {
+        Some(path) => fs::File::create_new(path)
+            .map(Stdio::from)
+            .map_err(|e| format!("cannot make `{}`: {e}.", path.display()))?,
+        None => Stdio::null(),
+    };
     // The time to start the program is a part of the limit.
     let start = Instant::now();
     let mut child = Command::new(program)
         .args(arguments)
         .env_clear()
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(printed)
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start `{program}`: {e}."))?;
@@ -502,7 +510,9 @@ fn run(command: &[String], seconds: u64) -> Result<Ended, String> {
         let Ok(ended) = child.try_wait() else {
             break Err("has a status that zerotrust cannot read");
         };
-        if let Some(known) = look(ended, start.elapsed(), seconds) {
+        let size = output.and_then(|path| fs::metadata(path).ok());
+        let size = size.map_or(0, |data| data.len());
+        if let Some(known) = look(ended, start.elapsed(), seconds, size) {
             break known;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -516,13 +526,13 @@ fn run(command: &[String], seconds: u64) -> Result<Ended, String> {
 }
 
 /// Judges the submission of the project with the commands of the newest seal (SPEC.md, the
-/// row of Stage 3). This version ends after `execute`, and it makes no certificate.
+/// row of Stage 3). This version gives the outcome, and it makes no certificate.
 fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
     let anchor = anchor::find(flag)?;
     // The work folder is the lock of `seal`, and it comes first. Thus the newest seal that
     // this validation reads stays the newest seal to its end.
     let new = anchor::begin(&anchor)?;
-    let result = judge(&anchor);
+    let result = judge(&anchor, &new);
     // A lock that stays stops each `seal` and each `validate`: the owner must know it.
     if let Err(e) = fs::remove_dir_all(&new) {
         line(&format!(
@@ -533,8 +543,11 @@ fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
     result
 }
 
-/// Does the work of `validate` while the anchor has the lock.
-fn judge(anchor: &Path) -> Result<ExitCode, String> {
+/// What zerotrust saw in a folder: the number of its files and bytes, and its manifest.
+type Seen = ((u64, u128), String);
+
+/// Does the work of `validate` while the anchor has the lock. `new` is the work folder.
+fn judge(anchor: &Path, new: &Path) -> Result<ExitCode, String> {
     let number = anchor::newest(anchor)?;
     if number == 0 {
         return Err("the anchor has no seal. Run `zerotrust seal` first.".into());
@@ -550,7 +563,7 @@ fn judge(anchor: &Path) -> Result<ExitCode, String> {
     let Some(policy::Validate {
         folders: [submission, outputs],
         limits: [seconds, files, bytes],
-        commands: [execute, _, stop],
+        commands: [execute, evaluate, stop],
     }) = rules.validate
     else {
         return Err(format!(
@@ -560,23 +573,21 @@ fn judge(anchor: &Path) -> Result<ExitCode, String> {
     let project = fs::metadata(".").map_err(|e| format!("cannot read the project folder: {e}."))?;
     let plain =
         |folder: &str, most| manifest::plain(folder.trim_end_matches('/'), project.dev(), most);
-    let submission = std::slice::from_ref(&submission);
     // The submission has no limit of files and of bytes. The plain check comes before the
     // hashes: zerotrust reads no file that is not plain.
     let all = (u64::MAX, u64::MAX);
+    let see = |folder: &String| -> Result<Seen, String> {
+        let counts = plain(folder, all)?;
+        Ok((counts, manifest::build(std::slice::from_ref(folder), true)?))
+    };
     let not_plain = |what: String| {
         format!(
             "the submission is not plain: {what}. Each thing in the folder of the submission must be a folder, or a file with one name."
         )
     };
-    let before = plain(&submission[0], all).map_err(not_plain)?;
-    let work = manifest::build(submission, true)?;
-    // Examines the submission again, and says if it is as it was before `stop`.
-    let examine = || -> Result<bool, String> {
-        Ok(plain(&submission[0], all)? == before && manifest::build(submission, true)? == work)
-    };
+    let work = see(&submission).map_err(not_plain)?;
     // Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10).
-    if run(&stop, seconds)? != Ok(0) {
+    if run(&stop, seconds, None)? != Ok(0) {
         return Err("`stop` did not end with the status 0. No submission ran. Examine the command `stop` of the policy.".into());
     }
     // Now no box is alive. A box of an earlier run, or `stop`, can change a file before this
@@ -584,7 +595,7 @@ fn judge(anchor: &Path) -> Result<ExitCode, String> {
     if compare(number, &sealed, "FAIL")?.is_none() {
         return Ok(ExitCode::from(FAIL));
     }
-    if !examine().map_err(not_plain)? {
+    if see(&submission).map_err(not_plain)? != work {
         return Err(
             "the submission changed while `stop` ran. No submission ran. Run `validate` again."
                 .into(),
@@ -592,78 +603,144 @@ fn judge(anchor: &Path) -> Result<ExitCode, String> {
     }
     let made = outputs.trim_end_matches('/');
     manifest::make(made, project.dev())?;
-    let executed = run(&execute, seconds).map_err(|e| {
+    let executed = run(&execute, seconds, None).map_err(|e| {
         let _ = fs::remove_dir(made);
         format!("{e} No submission ran.")
     })?;
     // After `execute` started, each problem is a cause of INCOMPLETE, and not an ERROR. A cause
     // has no text from a file: a submission can give a file its name.
-    let checked: Result<(u64, u128), String> = 'checks: {
-        if run(&stop, seconds).unwrap_or(Err("")) != Ok(0) {
-            break 'checks Err("`stop` did not end with the status 0 after `execute`".into());
-        }
-        // zerotrust examines the project and the submission for each status of `execute`. A
-        // check that did not end is not a difference: the cause says which of the two it is.
-        let cause = |same: Result<bool, String>, files: &str| match same {
+    let judged: Result<(&str, Vec<u8>), String> = 'judged: {
+        // Gives the cause if files are not as zerotrust saw them. A look that did not end is
+        // not a difference: the cause says which of the two it is.
+        let cause = |same: Result<bool, String>, files: &str, command: &str| match same {
             Ok(true) => None,
-            Ok(false) => Some(format!("{files} changed during `execute`")),
+            Ok(false) => Some(format!("{files} changed during `{command}`")),
             Err(what) => {
                 line(&format!("~ {what}"));
-                Some(format!("zerotrust cannot examine {files} after `execute`"))
+                Some(format!(
+                    "zerotrust cannot examine {files} after `{command}`"
+                ))
             }
         };
-        let agrees = compare(number, &sealed, "~").map(|rules| rules.is_some());
-        if let Some(cause) = cause(agrees, "the policy or a protected file") {
-            break 'checks Err(cause);
-        }
-        if let Some(cause) = cause(examine(), "the submission") {
-            break 'checks Err(cause);
+        // After each command: `stop`, then the project, then the submission. zerotrust does
+        // these for each status of the command.
+        let after = |command: &str| {
+            if run(&stop, seconds, None).unwrap_or(Err("")) != Ok(0) {
+                return Some(format!(
+                    "`stop` did not end with the status 0 after `{command}`"
+                ));
+            }
+            let agrees = compare(number, &sealed, "~").map(|rules| rules.is_some());
+            let unchanged = || see(&submission).map(|now| now == work);
+            cause(agrees, "the policy or a protected file", command)
+                .or_else(|| cause(unchanged(), "the submission", command))
+        };
+        if let Some(cause) = after("execute") {
+            break 'judged Err(cause);
         }
         match executed {
             Ok(0) => {}
-            Ok(status) => break 'checks Err(format!("`execute` had the status {status}")),
-            Err(why) => break 'checks Err(format!("`execute` {why}")),
+            Ok(status) => break 'judged Err(format!("`execute` had the status {status}")),
+            Err(why) => break 'judged Err(format!("`execute` {why}")),
         }
         // The count of the outputs stops at the first file above a limit.
         match plain(&outputs, (files, bytes)) {
             Err(what) => {
                 line(&format!("~ {what}"));
-                Err("a thing in the outputs is not plain".into())
+                break 'judged Err("a thing in the outputs is not plain".into());
             }
-            Ok((n, b)) if n > files || b > u128::from(bytes) => Err(format!(
-                "the outputs are above a limit: `files: {files}`, `bytes: {bytes}`"
+            Ok((n, b)) if n > files || b > u128::from(bytes) => {
+                break 'judged Err(format!(
+                    "the outputs are above a limit: `files: {files}`, `bytes: {bytes}`"
+                ));
+            }
+            Ok((n, b)) => line(&format!(
+                "Submission files: {}. Output files: {n}, {b} bytes.",
+                work.0.0
             )),
-            Ok(counts) => Ok(counts),
+        }
+        // The outputs that `evaluate` gets. After `evaluate`, they must be the same.
+        let results = see(&outputs);
+        let seen = results.as_ref().map(|_| true).map_err(String::clone);
+        if let Some(cause) = cause(seen, "the outputs", "execute") {
+            break 'judged Err(cause);
+        }
+        // `evaluate` prints the measurement into a file in the work folder of the anchor.
+        // zerotrust reads it one time, when `evaluate` ended, and not more than its limit: a
+        // program that `evaluate` left can write the file still.
+        let printed = new.join("output");
+        let evaluated = run(&evaluate, seconds, Some(&printed));
+        let mut measurement = Vec::new();
+        let read =
+            fs::File::open(&printed).and_then(|file| file.take(MOST).read_to_end(&mut measurement));
+        if let Some(cause) = after("evaluate") {
+            break 'judged Err(cause);
+        }
+        let unchanged = see(&outputs).map(|now| Ok(now) == results);
+        if let Some(cause) = cause(unchanged, "the outputs", "evaluate") {
+            break 'judged Err(cause);
+        }
+        let status = match evaluated {
+            Ok(Ok(status)) => status,
+            Ok(Err(why)) => break 'judged Err(format!("`evaluate` {why}")),
+            Err(what) => {
+                line(&format!("~ {what}"));
+                break 'judged Err("zerotrust cannot start `evaluate`".into());
+            }
+        };
+        if read.is_err() {
+            break 'judged Err("zerotrust cannot read what `evaluate` printed".into());
+        }
+        // The evaluation of the owner is the judge: the status 0 and the status 10 are its
+        // two judgments, and each other status is no judgment.
+        match status {
+            0 => Ok(("ACCEPTED", measurement)),
+            10 => Ok(("REJECTED", measurement)),
+            _ => Err(format!("`evaluate` had the status {status}")),
         }
     };
-    match checked {
-        Ok((n, b)) => line(&format!(
-            "Submission files: {}. Output files: {n}, {b} bytes.",
-            before.0
-        )),
-        Err(cause) => line(&format!("INCOMPLETE: {cause}")),
+    match &judged {
+        Ok((outcome, measurement)) => {
+            // The start of the measurement, on one line: `line` shows each control character
+            // as a code. Thus what `evaluate` printed cannot start a line of zerotrust.
+            let start = String::from_utf8_lossy(&measurement[..measurement.len().min(300)]);
+            let more = if measurement.len() > 300 { " ..." } else { "" };
+            let bytes = measurement.len();
+            line(format!("Measurement: {bytes} bytes. {}{more}", start.trim_end()).trim_end());
+            line(&format!("Outcome: {outcome}"));
+        }
+        Err(cause) => line(&format!("Outcome: INCOMPLETE: {cause}")),
     }
-    Err("zerotrust made no certificate: this version of `validate` ends after `execute`.".into())
+    Err(
+        "zerotrust made no certificate: this version of `validate` does not sign an outcome."
+            .into(),
+    )
 }
 
 /// How a command ended: its status, or why zerotrust has no status.
 type Ended = Result<i32, &'static str>;
 const LATE: &str = "did not end in the limit `seconds`";
 const SIGNAL: &str = "ended with no status: a signal stopped it";
+const LOUD: &str = "printed more than 1048576 bytes";
+/// The most bytes that `evaluate` can print: a measurement has this limit.
+const MOST: u64 = 1 << 20;
 
 /// Says what zerotrust knows after one look at a command: how it ended, or `None` if
 /// zerotrust must look again. The limit comes first: zerotrust counts only an end that it
-/// saw in the limit.
-fn look(ended: Option<ExitStatus>, elapsed: Duration, seconds: u64) -> Option<Ended> {
+/// saw in the limit. `printed` is the number of bytes that the command printed.
+fn look(ended: Option<ExitStatus>, elapsed: Duration, seconds: u64, printed: u64) -> Option<Ended> {
     if elapsed >= Duration::from_secs(seconds) {
         return Some(Err(LATE));
+    }
+    if printed > MOST {
+        return Some(Err(LOUD));
     }
     ended.map(|status| status.code().ok_or(SIGNAL))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LATE, SIGNAL, look};
+    use super::{LATE, LOUD, MOST, SIGNAL, look};
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
     use std::time::Duration;
@@ -676,15 +753,27 @@ mod tests {
         let exited = Some(ExitStatus::from_raw(3 << 8));
         let before = Duration::from_millis(1999);
         let (at, after) = (Duration::from_secs(2), Duration::from_millis(2001));
-        assert_eq!(look(exited, before, 2), Some(Ok(3)));
-        assert_eq!(look(exited, at, 2), Some(Err(LATE)));
-        assert_eq!(look(exited, after, 2), Some(Err(LATE)));
+        assert_eq!(look(exited, before, 2, 0), Some(Ok(3)));
+        assert_eq!(look(exited, at, 2, 0), Some(Err(LATE)));
+        assert_eq!(look(exited, after, 2, 0), Some(Err(LATE)));
         // The signal 9 stopped this command: it has no status.
         let stopped = Some(ExitStatus::from_raw(9));
-        assert_eq!(look(stopped, before, 2), Some(Err(SIGNAL)));
+        assert_eq!(look(stopped, before, 2, 0), Some(Err(SIGNAL)));
         assert_ne!(LATE, SIGNAL);
         // For a command that runs, zerotrust looks again before the limit, and not after it.
-        assert_eq!(look(None, before, 2), None);
-        assert_eq!(look(None, at, 2), Some(Err(LATE)));
+        assert_eq!(look(None, before, 2, 0), None);
+        assert_eq!(look(None, at, 2, 0), Some(Err(LATE)));
+    }
+
+    /// A command that printed more than the limit of a measurement has no good end: its status
+    /// does not count, and zerotrust does not look again. The number at the limit is good.
+    #[test]
+    fn a_command_that_printed_too_much_has_no_good_end() {
+        let (exited, before) = (Some(ExitStatus::from_raw(0)), Duration::from_millis(1999));
+        assert_eq!(look(exited, before, 2, MOST), Some(Ok(0)));
+        assert_eq!(look(exited, before, 2, MOST + 1), Some(Err(LOUD)));
+        assert_eq!(look(None, before, 2, MOST), None);
+        assert_eq!(look(None, before, 2, MOST + 1), Some(Err(LOUD)));
+        assert_eq!(MOST, 1048576);
     }
 }

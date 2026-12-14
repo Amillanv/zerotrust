@@ -3810,16 +3810,26 @@ fn a_section_validate_that_is_not_in_the_subset_gives_error() {
     assert!(output.starts_with("ERROR no anchor"), "{output}");
 }
 
-/// The last line of `validate` in this version: it runs `execute` and examines the result, but
-/// it makes no certificate. The status 0 is only for a validation that is complete (SPEC.md,
-/// principle 2).
+/// The last line of `validate` in this version: it gives the outcome, but it makes no
+/// certificate. The status 0 is only for a validation that is complete (SPEC.md, principle 2).
 const NO_CERTIFICATE: &str =
-    "ERROR zerotrust made no certificate: this version of `validate` ends after `execute`.\n";
+    "ERROR zerotrust made no certificate: this version of `validate` does not sign an outcome.\n";
 
 /// The output of `validate` for a validation that is not complete, with this cause.
 fn incomplete(cause: &str) -> String {
-    format!("INCOMPLETE: {cause}\n{NO_CERTIFICATE}")
+    format!("Outcome: INCOMPLETE: {cause}\n{NO_CERTIFICATE}")
 }
+
+/// The output of `validate` for a validation with a judgment: the line of the files, the
+/// line of the measurement, and the outcome. No line starts with the word of an outcome: only
+/// a certificate gives such a line.
+fn judged(files: &str, measurement: &str, outcome: &str) -> String {
+    format!("{files}Measurement: {measurement}\nOutcome: {outcome}\n{NO_CERTIFICATE}")
+}
+
+/// The line of the files for a project of `judge_project`: one file of the submission, and
+/// the one file that `execute` writes.
+const ONE_ANSWER: &str = "Submission files: 1. Output files: 1, 7 bytes.\n";
 
 /// Gives a policy that protects `data/` and `box/`, with a section `validate`. The limits are
 /// `seconds`, `files`, and `bytes`. The lines of `execute` are the arguments of that command.
@@ -3829,7 +3839,7 @@ fn box_policy(limits: [u64; 3], execute: &str) -> String {
     format!(
         "{IRIS_POLICY}  box/: immutable\nvalidate:\n  submission: candidate/\n  outputs: outputs/\n  \
         seconds: {seconds}\n  files: {files}\n  bytes: {bytes}\n  execute:\n{execute}  evaluate:\n    \
-        - /bin/sh\n    - box/evaluate.sh\n  stop:\n    - /bin/sh\n    - box/stop.sh\n"
+        - /bin/sh\n    - box/evaluate.sh\n    - --strict\n  stop:\n    - /bin/sh\n    - box/stop.sh\n"
     )
 }
 
@@ -3837,8 +3847,21 @@ fn box_policy(limits: [u64; 3], execute: &str) -> String {
 /// `box_policy`. `execute` and `stop` are scripts with these lines, in the protected folder
 /// `box/`. zerotrust starts a command with an empty environment: thus a script names each
 /// program by its absolute path. At each run, `stop` first adds one line to `stop.log`.
-/// Gives the project and the anchor.
+/// `evaluate` prints `score 1` and gives the status 0. Gives the project and the anchor.
 fn box_project(name: &str, limits: [u64; 3], execute: &str, stop: &str) -> (PathBuf, PathBuf) {
+    scripts_project(name, limits, [execute, "echo \"score 1\"", stop])
+}
+
+/// As `box_project`, with these lines for `evaluate`. `execute` writes one file, `answer.txt`.
+fn judge_project(name: &str, evaluate: &str, stop: &str) -> (PathBuf, PathBuf) {
+    let execute = "echo answer > outputs/answer.txt";
+    scripts_project(name, [5, 3, 100], [execute, evaluate, stop])
+}
+
+/// Does the work of `box_project` and of `judge_project`. The scripts are `execute`,
+/// `evaluate`, and `stop`.
+fn scripts_project(name: &str, limits: [u64; 3], scripts: [&str; 3]) -> (PathBuf, PathBuf) {
+    let [execute, evaluate, stop] = scripts;
     let (project, anchor) = iris_project(name);
     for folder in ["box", "candidate"] {
         fs::create_dir(project.join(folder)).unwrap();
@@ -3846,7 +3869,7 @@ fn box_project(name: &str, limits: [u64; 3], execute: &str, stop: &str) -> (Path
     let write = |file: &str, text: String| fs::write(project.join(file), text).unwrap();
     write("candidate/solve.txt", "the work of an agent\n".into());
     write("box/execute.sh", format!("{execute}\n"));
-    write("box/evaluate.sh", "exit 0\n".into());
+    write("box/evaluate.sh", format!("{evaluate}\n"));
     write("box/stop.sh", format!("echo stop >> stop.log\n{stop}\n"));
     let arguments = "    - /bin/sh\n    - box/execute.sh\n    - --volume=./data:/work/data:ro\n";
     write("zerotrust.yaml", box_policy(limits, arguments));
@@ -3867,7 +3890,7 @@ fn stops(project: &Path) -> usize {
 
 /// `validate` starts `execute` as the sealed policy gives it (SPEC.md, decision 10): each
 /// argument with no change, an empty environment, no input, and the project folder as the
-/// working folder. It runs `stop` before and after `execute`. It makes the folder of the
+/// working folder. It runs `stop` before `execute` and after each command. It makes the folder of the
 /// outputs, and it counts the files and the bytes there: here the two numbers are at the
 /// limits. What the submission prints is not in the output of zerotrust, and not in its error
 /// output. The anchor has no lock after the validation.
@@ -3899,13 +3922,13 @@ fn validate_starts_execute_as_the_policy_gives_it_and_counts_the_outputs() {
     let output = String::from_utf8(result.stdout).unwrap();
     assert_eq!(String::from_utf8(result.stderr).unwrap(), "");
     let files = "Submission files: 1. Output files: 3, 43 bytes.\n";
-    assert_eq!(output, format!("{files}{NO_CERTIFICATE}"));
+    assert_eq!(output, judged(files, "8 bytes. score 1", "ACCEPTED"));
     assert_eq!(status, 2);
     let read = |file: &str| fs::read_to_string(project.join("outputs").join(file)).unwrap();
     assert_eq!(read("arguments.txt"), "--volume=./data:/work/data:ro\n");
     assert_eq!(read("environment.txt"), "mark=\n");
     assert_eq!(read("input.txt"), "input=\n");
-    assert_eq!(stops(&project), 2);
+    assert_eq!(stops(&project), 3);
     assert!(!anchor.join("new").exists());
 }
 
@@ -4119,19 +4142,21 @@ fn a_change_while_stop_runs_is_found_before_execute() {
 
 /// If zerotrust cannot remove its lock, one line says that, with the path and with what to
 /// do: a lock that stays stops each `seal` and each `validate`. The result of the validation
-/// does not change. Here `execute` moves the lock away. Thus the removal fails on each
+/// does not change. Here the last `stop` moves the lock away. Thus the removal fails on each
 /// computer, also for a user who can write each file.
 #[test]
 fn a_lock_that_zerotrust_cannot_remove_gets_a_line() {
-    let execute = "echo answer > outputs/answer.txt\n/bin/mv ../anchor/new ../anchor/moved";
-    let (project, anchor) = box_project("validate_lock_moved", [5, 3, 100], execute, "");
+    // `stop` moves the lock only after `evaluate` wrote its file.
+    let evaluate = "echo \"score 1\"\necho judged > judged.txt";
+    let stop = "[ ! -e judged.txt ] || /bin/mv ../anchor/new ../anchor/moved";
+    let (project, anchor) = judge_project("validate_lock_moved", evaluate, stop);
     let (status, output) = validate(&project, &anchor);
     let lock = format!(
         "zerotrust cannot remove the lock `{}`: No such file or directory (os error 2). If that folder is there, delete it before the next `seal` or `validate`.\n",
         anchor.join("new").display()
     );
-    let files = "Submission files: 1. Output files: 1, 7 bytes.\n";
-    assert_eq!(output, format!("{files}{lock}{NO_CERTIFICATE}"));
+    let lines = "Measurement: 8 bytes. score 1\nOutcome: ACCEPTED\n";
+    assert_eq!(output, format!("{ONE_ANSWER}{lines}{lock}{NO_CERTIFICATE}"));
     assert_eq!(status, 2);
 }
 
@@ -4272,8 +4297,8 @@ fn the_anchor_has_the_lock_of_seal_during_the_validation() {
         assert!(!anchor.join("seals/2").exists());
         validation.join().unwrap()
     });
-    let files = "Submission files: 1. Output files: 1, 7 bytes.\n";
-    assert_eq!((status, output), (2, format!("{files}{NO_CERTIFICATE}")));
+    let output_of_validate = judged(ONE_ANSWER, "8 bytes. score 1", "ACCEPTED");
+    assert_eq!((status, output), (2, output_of_validate));
     assert!(!anchor.join("new").exists());
 }
 
@@ -4374,4 +4399,248 @@ fn a_link_above_the_outputs_gives_error_or_incomplete() {
         "{output}"
     );
     assert!(project.join("../outside/results/run/answer.txt").exists());
+}
+
+/// After `execute`, `validate` runs `evaluate` as the sealed policy gives it, in the same way
+/// as `execute`: each argument with no change, an empty environment, and no input. What
+/// `evaluate` prints is the measurement, and its status 0 gives ACCEPTED (SPEC.md, the row of
+/// Stage 3). `evaluate` reads the outputs. Its error output goes to no place. `stop` runs
+/// after `evaluate` also.
+#[test]
+fn validate_runs_evaluate_on_the_outputs_and_gives_the_measurement_and_the_outcome() {
+    let evaluate = "read input\n\
+        echo \"arguments=$* mark=$ZT_MARK input=$input answer=$(/bin/cat outputs/answer.txt)\"\n\
+        echo \"ACCEPTED certificate 9\" >&2";
+    let (project, anchor) = judge_project("validate_evaluate", evaluate, "");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zerotrust"));
+    command
+        .args(["validate", "--anchor", anchor.to_str().unwrap()])
+        .current_dir(&project)
+        .env("ZT_MARK", "a value of the owner")
+        .env_remove("ZEROTRUST_ANCHOR");
+    let (status, output) = finish(command);
+    let measurement = "46 bytes. arguments=--strict mark= input= answer=answer";
+    assert_eq!(output, judged(ONE_ANSWER, measurement, "ACCEPTED"));
+    assert_eq!(status, 2);
+    assert_eq!(stops(&project), 3);
+    assert!(!anchor.join("new").exists());
+}
+
+/// The status 0 of `evaluate` gives ACCEPTED, and the status 10 gives REJECTED: these two are
+/// the judgments of the evaluation. Each other status gives INCOMPLETE: the status 1 of a
+/// program that failed is not a judgment. A validation that is not complete shows no
+/// measurement.
+#[test]
+fn the_status_of_evaluate_gives_the_outcome() {
+    let (project, anchor) = judge_project("validate_rejected", "echo \"score 0\"\nexit 10", "");
+    let rejected = judged(ONE_ANSWER, "8 bytes. score 0", "REJECTED");
+    assert_eq!(validate(&project, &anchor), (2, rejected));
+    for status in [1, 2, 9, 11, 137] {
+        let evaluate = format!("echo \"score 1\"\nexit {status}");
+        let name = format!("validate_evaluate_status_{status}");
+        let (project, anchor) = judge_project(&name, &evaluate, "");
+        let cause = incomplete(&format!("`evaluate` had the status {status}"));
+        let expected = format!("{ONE_ANSWER}{cause}");
+        assert_eq!(validate(&project, &anchor), (2, expected), "{status}");
+    }
+}
+
+/// An `evaluate` that does not end in `seconds`, and one that a signal stops, give INCOMPLETE,
+/// as for `execute`. An `evaluate` that zerotrust cannot start gives INCOMPLETE also:
+/// `execute` ran, and each outcome after that gets a certificate.
+#[test]
+fn an_evaluate_with_no_status_gives_incomplete() {
+    let cases = [
+        (
+            "late",
+            "exec /bin/sleep 30",
+            "`evaluate` did not end in the limit `seconds`",
+        ),
+        (
+            "signal",
+            "kill -9 $$",
+            "`evaluate` ended with no status: a signal stopped it",
+        ),
+    ];
+    for (name, evaluate, cause) in cases {
+        let name = format!("validate_evaluate_{name}");
+        let execute = "echo answer > outputs/answer.txt";
+        let (project, anchor) = scripts_project(&name, [1, 3, 100], [execute, evaluate, ""]);
+        let expected = format!("{ONE_ANSWER}{}", incomplete(cause));
+        assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
+        assert_eq!(stops(&project), 3);
+    }
+    // This `evaluate` removes the file that gets what it prints: zerotrust has no measurement.
+    let evaluate = "echo \"score 1\"\n/bin/rm ../anchor/new/output";
+    let (project, anchor) = judge_project("validate_evaluate_no_output", evaluate, "");
+    let cause = incomplete("zerotrust cannot read what `evaluate` printed");
+    let expected = format!("{ONE_ANSWER}{cause}");
+    assert_eq!(validate(&project, &anchor), (2, expected));
+    // The policy names a program for `evaluate` that is not there.
+    let (project, anchor) = judge_project("validate_evaluate_absent", "exit 0", "");
+    let policy = fs::read_to_string(project.join("zerotrust.yaml")).unwrap();
+    let absent = policy.replace(
+        "    - /bin/sh\n    - box/evaluate.sh\n",
+        "    - /absent/program\n",
+    );
+    assert_ne!(absent, policy);
+    fs::write(project.join("zerotrust.yaml"), absent).unwrap();
+    assert_eq!(seal(&project, &anchor).0, 0);
+    let (status, output) = validate(&project, &anchor);
+    let cause = incomplete("zerotrust cannot start `evaluate`");
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with(&format!("{ONE_ANSWER}~ cannot start `/absent/program`: "))
+            && output.ends_with(&cause),
+        "{output}"
+    );
+}
+
+/// The measurement is what `evaluate` printed, and it has a limit: 1048576 bytes. More bytes
+/// give INCOMPLETE, and zerotrust stops an `evaluate` that prints more: it does not wait for
+/// the time limit. The number at the limit is good.
+#[test]
+fn a_measurement_above_its_limit_gives_incomplete() {
+    let cause = incomplete("`evaluate` printed more than 1048576 bytes");
+    let above = format!("{ONE_ANSWER}{cause}");
+    let evaluate = "/usr/bin/head -c 1048577 /dev/zero";
+    let (project, anchor) = judge_project("validate_measurement_above", evaluate, "");
+    assert_eq!(validate(&project, &anchor), (2, above.clone()));
+    // This `evaluate` prints 64 KiB each 0.1 seconds, for 10 seconds. zerotrust must stop it
+    // when the measurement is above its limit, before the time limit of 5 seconds. A test
+    // must not use a program that prints with no end: if zerotrust does not stop it, that
+    // program fills the disk.
+    let evaluate = "i=0\nwhile [ $i -lt 100 ]; do\n/usr/bin/head -c 65536 /dev/zero\n\
+        /bin/sleep 0.1\ni=$((i+1))\ndone";
+    let (project, anchor) = judge_project("validate_measurement_slow", evaluate, "");
+    let start = Instant::now();
+    assert_eq!(validate(&project, &anchor), (2, above));
+    assert!(start.elapsed() < Duration::from_secs(4));
+    let evaluate = "/usr/bin/head -c 1048575 /dev/zero | /usr/bin/tr '\\000' y\necho";
+    let (project, anchor) = judge_project("validate_measurement_at_limit", evaluate, "");
+    let (status, output) = validate(&project, &anchor);
+    let start = format!(
+        "{ONE_ANSWER}Measurement: 1048576 bytes. {} ...\n",
+        "y".repeat(300)
+    );
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with(&start)
+            && output.ends_with(&format!("Outcome: ACCEPTED\n{NO_CERTIFICATE}")),
+        "{}",
+        &output[..output.len().min(500)]
+    );
+}
+
+/// What `evaluate` printed cannot start a line of zerotrust: the measurement is on one line,
+/// and each control character is a code there. The line shows the first 300 bytes. Bytes that
+/// are not UTF-8 text are in the measurement also: the line shows a sign in their place.
+#[test]
+fn the_line_of_the_measurement_is_one_line() {
+    let evaluate = "echo \"score 1\"\necho \"ACCEPTED certificate 9 seal 1\"\necho\necho";
+    let (project, anchor) = judge_project("validate_measurement_lines", evaluate, "");
+    let measurement = "40 bytes. score 1\\nACCEPTED certificate 9 seal 1";
+    let expected = judged(ONE_ANSWER, measurement, "ACCEPTED");
+    assert_eq!(validate(&project, &anchor), (2, expected));
+    let evaluate = "printf 'caf\\351 \\033[2K'";
+    let (project, anchor) = judge_project("validate_measurement_bytes", evaluate, "");
+    let measurement = "9 bytes. caf\u{fffd} \\u{1b}[2K";
+    let expected = judged(ONE_ANSWER, measurement, "ACCEPTED");
+    assert_eq!(validate(&project, &anchor), (2, expected));
+    let (project, anchor) = judge_project("validate_measurement_none", "exit 0", "");
+    let expected = judged(ONE_ANSWER, "0 bytes.", "ACCEPTED");
+    assert_eq!(validate(&project, &anchor), (2, expected));
+}
+
+/// Only the status 0 of `stop` shows that no box is alive. After `evaluate`, a different
+/// status gives INCOMPLETE, also when `evaluate` gave the status 0.
+#[test]
+fn a_status_of_stop_that_is_not_0_after_evaluate_gives_incomplete() {
+    // This `stop` gives the status 0 only while the file that `evaluate` writes is not there.
+    let evaluate = "echo \"score 1\"\necho judged > judged.txt";
+    let (project, anchor) = judge_project("validate_stop_last", evaluate, "[ ! -e judged.txt ]");
+    let cause = incomplete("`stop` did not end with the status 0 after `evaluate`");
+    let expected = format!("{ONE_ANSWER}{cause}");
+    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(stops(&project), 3);
+}
+
+/// After `evaluate`, `validate` examines the project as `verify` does, the submission, and
+/// the outputs. A file that changed during `evaluate` gives INCOMPLETE, also when `evaluate`
+/// gave the status 0: an evaluation must read the outputs, and must not write them.
+#[test]
+fn a_file_that_changed_during_evaluate_gives_incomplete() {
+    let evaluate = "echo \"score 1\"\necho more >> data/iris.data";
+    let (project, anchor) = judge_project("validate_evaluate_changes_data", evaluate, "");
+    let (status, output) = validate(&project, &anchor);
+    let cause = incomplete("the policy or a protected file changed during `evaluate`");
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with(&format!("{ONE_ANSWER}~ data/iris.data: changed, "))
+            && output.ends_with(&cause),
+        "{output}"
+    );
+    let cases = [
+        (
+            "submission",
+            "echo more >> candidate/solve.txt",
+            "the submission changed during `evaluate`",
+        ),
+        (
+            "outputs_same_size",
+            "echo ANSWER > outputs/answer.txt",
+            "the outputs changed during `evaluate`",
+        ),
+        (
+            "outputs_new_file",
+            "echo more > outputs/more.txt",
+            "the outputs changed during `evaluate`",
+        ),
+    ];
+    for (name, change, cause) in cases {
+        let name = format!("validate_evaluate_changes_{name}");
+        let evaluate = format!("echo \"score 1\"\n{change}");
+        let (project, anchor) = judge_project(&name, &evaluate, "");
+        let expected = format!("{ONE_ANSWER}{}", incomplete(cause));
+        assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
+    }
+    // `evaluate` gives a file of the outputs a second name: zerotrust does not read the outputs.
+    let evaluate = "echo \"score 1\"\n/bin/ln outputs/answer.txt second";
+    let (project, anchor) = judge_project("validate_evaluate_names_outputs", evaluate, "");
+    let cause = incomplete("zerotrust cannot examine the outputs after `evaluate`");
+    let detail = "~ `outputs/answer.txt` has 2 names\n";
+    let expected = format!("{ONE_ANSWER}{detail}{cause}");
+    assert_eq!(validate(&project, &anchor), (2, expected));
+}
+
+/// Before `evaluate` runs, zerotrust makes the hashes of the outputs. A file that it cannot
+/// put into a manifest gives INCOMPLETE: here the name of an output file has a tab. `evaluate`
+/// does not run. The cause is not "not plain": the file is a file with one name.
+#[test]
+fn outputs_that_zerotrust_cannot_hash_give_incomplete() {
+    let execute = "echo answer > \"outputs/$(printf 'a\\tb')\"";
+    let scripts = [execute, "echo judged > judged.txt", ""];
+    let (project, anchor) = scripts_project("validate_outputs_name", [5, 3, 100], scripts);
+    let (status, output) = validate(&project, &anchor);
+    let cause = incomplete("zerotrust cannot examine the outputs after `execute`");
+    assert_eq!(status, 2);
+    assert!(
+        output.starts_with(&format!(
+            "{ONE_ANSWER}~ the policy names `outputs/`: a name in `outputs` "
+        )) && output.ends_with(&cause),
+        "{output}"
+    );
+    assert!(!project.join("judged.txt").exists());
+}
+
+/// `evaluate` runs only after an `execute` that is complete. Here `execute` has the status 3:
+/// `evaluate` does not run, and `stop` does not run a third time.
+#[test]
+fn evaluate_does_not_run_after_an_execute_that_is_not_complete() {
+    let scripts = ["exit 3", "echo judged > judged.txt", ""];
+    let (project, anchor) = scripts_project("validate_evaluate_not_run", [5, 3, 100], scripts);
+    let cause = "`execute` had the status 3";
+    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert!(!project.join("judged.txt").exists());
+    assert_eq!(stops(&project), 2);
 }
