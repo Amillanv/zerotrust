@@ -4154,17 +4154,18 @@ fn a_change_while_stop_runs_is_found_before_execute() {
         "{output}"
     );
     assert!(execute_did_not_run(&project));
-    // The first `stop` moves the lock of zerotrust away, or it puts a seal 2 into the anchor:
-    // the seal of this validation is not the newest seal.
+    // The first `stop` changes the anchor: it moves the lock of zerotrust away, it puts a
+    // seal 2 into the anchor, or it changes the manifest of the seal of this validation.
     let cases = [
         ("lock", "/bin/mv ../anchor/new ../anchor/moved"),
         ("seal", "/bin/cp -R ../anchor/seals/1 ../anchor/seals/2"),
+        ("manifest", "echo more >> ../anchor/seals/1/manifest"),
     ];
     for (name, change) in cases {
         let stop = format!("[ -e changed ] || {change}\necho yes > changed");
         let name = format!("validate_stop_changes_{name}");
         let (project, anchor) = box_project(&name, [5, 3, 100], execute, &stop);
-        let error = "ERROR the lock or the seals of the anchor changed while `stop` ran. No submission ran. Run `validate` again.\n";
+        let error = "ERROR the anchor changed while `stop` ran. No submission ran. Run `verify`, and then run `validate` again.\n";
         assert_eq!(validate(&project, &anchor), (2, error.into()), "{name}");
         assert!(execute_did_not_run(&project), "{name}");
         assert!(!anchor.join("new").exists(), "{name}");
@@ -4228,7 +4229,7 @@ fn zerotrust_gives_no_judgment_and_removes_no_folder_when_it_has_no_lock() {
         let stop = format!("[ ! -e judged.txt ] || {{\n{away}\n}}");
         let name = format!("validate_lock_{name}");
         let (project, anchor) = judge_project(&name, evaluate, &stop);
-        let cause = incomplete("the lock or the seals of the anchor changed during `evaluate`");
+        let cause = incomplete("the anchor changed during `evaluate`");
         let expected = format!("{ONE_ANSWER}{cause}");
         assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
         let policy = fs::read_to_string(anchor.join("new/policy")).ok();
@@ -4241,43 +4242,63 @@ fn zerotrust_gives_no_judgment_and_removes_no_folder_when_it_has_no_lock() {
         "",
     ];
     let (project, anchor) = scripts_project("validate_lock_moved_early", [5, 3, 100], scripts);
-    let cause = incomplete("the lock or the seals of the anchor changed during `execute`");
+    let cause = incomplete("the anchor changed during `execute`");
     assert_eq!(validate(&project, &anchor), (2, cause));
     assert!(!project.join("judged.txt").exists());
     assert_eq!(stops(&project), 2);
 }
 
 /// The lock is for one thing: the seal of the validation stays the newest seal to the end. A
-/// program that can write the anchor can go around each lock. Thus zerotrust reads the number
-/// of the newest seal again after each command. Here `evaluate` moves the lock away, puts a
-/// seal 2 into the anchor, and moves the lock back: zerotrust has its lock at the end, and
-/// the outcome is INCOMPLETE. An anchor that zerotrust cannot examine gives INCOMPLETE also.
+/// program that can write the anchor can go around each lock. Thus zerotrust reads the anchor
+/// again after each command, as `verify` reads it: the number of the newest seal, the key,
+/// and the seal with its signature. Here `evaluate` moves the lock away, puts a seal 2 into
+/// the anchor, and moves the lock back: zerotrust has its lock at the end, and the outcome is
+/// INCOMPLETE. A changed manifest of the seal gives INCOMPLETE also: its signature is not
+/// good. An anchor that zerotrust cannot examine gives INCOMPLETE also.
 #[test]
-fn a_seal_that_comes_during_the_validation_gives_no_judgment() {
-    let evaluate = "/bin/mv ../anchor/new ../anchor/aside\n\
-        /bin/cp -R ../anchor/seals/1 ../anchor/seals/2\n\
-        /bin/mv ../anchor/aside ../anchor/new\necho \"score 1\"";
-    let (project, anchor) = judge_project("validate_seal_during", evaluate, "");
-    let files = "the lock or the seals of the anchor";
-    let cause = incomplete(&format!("{files} changed during `evaluate`"));
-    let expected = format!("{ONE_ANSWER}{cause}");
-    assert_eq!(validate(&project, &anchor), (2, expected));
-    assert!(anchor.join("seals/2").exists());
-    assert!(!anchor.join("new").exists());
-    // A file in `seals` is not a seal: zerotrust cannot read the number of the newest seal.
-    let evaluate = "echo more > ../anchor/seals/more\necho \"score 1\"";
-    let (project, anchor) = judge_project("validate_seal_not_read", evaluate, "");
-    let (status, output) = validate(&project, &anchor);
-    let cause = incomplete(&format!(
-        "zerotrust cannot examine {files} after `evaluate`"
-    ));
-    assert_eq!(status, 2);
-    assert!(
-        output.starts_with(&format!("{ONE_ANSWER}~ `"))
-            && output.contains("more` is not a seal.")
-            && output.ends_with(&cause),
-        "{output}"
-    );
+fn an_anchor_that_changes_during_the_validation_gives_no_judgment() {
+    let cases = [
+        (
+            "seal",
+            "/bin/mv ../anchor/new ../anchor/aside\n\
+            /bin/cp -R ../anchor/seals/1 ../anchor/seals/2\n\
+            /bin/mv ../anchor/aside ../anchor/new",
+        ),
+        ("manifest", "echo more >> ../anchor/seals/1/manifest"),
+    ];
+    for (name, change) in cases {
+        let evaluate = format!("{change}\necho \"score 1\"");
+        let name = format!("validate_anchor_{name}");
+        let (project, anchor) = judge_project(&name, &evaluate, "");
+        let cause = incomplete("the anchor changed during `evaluate`");
+        let expected = format!("{ONE_ANSWER}{cause}");
+        assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
+        assert!(!anchor.join("new").exists(), "{name}");
+    }
+    // A file in `seals` is not a seal, and a file `key.pub` with one more line is not the key
+    // that `init` wrote: zerotrust cannot examine the anchor.
+    let cases = [
+        ("not_a_seal", "seals/more", "more` is not a seal."),
+        (
+            "key",
+            "key.pub",
+            "the file `key.pub` of the anchor is not a key",
+        ),
+    ];
+    for (name, file, detail) in cases {
+        let evaluate = format!("echo more >> ../anchor/{file}\necho \"score 1\"");
+        let name = format!("validate_anchor_{name}");
+        let (project, anchor) = judge_project(&name, &evaluate, "");
+        let (status, output) = validate(&project, &anchor);
+        let cause = incomplete("zerotrust cannot examine the anchor after `evaluate`");
+        assert_eq!(status, 2, "{name}");
+        assert!(
+            output.starts_with(&format!("{ONE_ANSWER}~ "))
+                && output.contains(detail)
+                && output.ends_with(&cause),
+            "{name}: {output}"
+        );
+    }
 }
 
 /// After `execute`, a thing in the outputs that is not plain gives INCOMPLETE: a link, a file
