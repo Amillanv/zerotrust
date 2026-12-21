@@ -183,12 +183,16 @@ pub fn examine(new: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
             return Err(changed(&path));
         }
     }
-    // One more thing in the folder is not what zerotrust wrote: it gets no number.
-    let things = fs::read_dir(new).map_err(|e| failed("read", new, &e))?;
-    match things.count() == files.len() {
-        true => Ok(()),
-        false => Err(changed(new)),
+    // Each thing in the folder must be one of these files: a thing that zerotrust did not
+    // write gets no number. A thing that zerotrust cannot read is an error.
+    let fail = |e: std::io::Error| failed("read", new, &e);
+    for thing in fs::read_dir(new).map_err(fail)? {
+        let name = thing.map_err(fail)?.file_name();
+        if !files.iter().any(|(file, _)| name == **file) {
+            return Err(changed(new));
+        }
     }
+    Ok(())
 }
 
 /// Gives the work folder its number in one step. Thus a folder with a number is always

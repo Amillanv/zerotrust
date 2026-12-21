@@ -2995,7 +2995,30 @@ fn run_at_terminal_with(
     variables: &[(&str, &Path)],
     at_question: &dyn Fn(),
 ) -> (i32, String) {
-    terminal(project, args, answer, variables, at_question, false)
+    terminal(project, args, answer, variables, at_question, false, None)
+}
+
+/// Runs zerotrust at a false terminal, and gives the exit status, the standard output, and
+/// the error output of zerotrust. Each of the two outputs goes into a file of its own.
+/// `ssh-keygen` asks for the passphrase at the terminal, and not through these outputs.
+#[cfg(unix)]
+fn streams_at_terminal(
+    project: &Path,
+    args: &[&str],
+    answer: &str,
+    variables: &[(&str, &Path)],
+) -> (i32, String, String) {
+    let errors = project.with_file_name("errors");
+    let (status, output) = terminal(
+        project,
+        args,
+        answer,
+        variables,
+        &|| (),
+        false,
+        Some(&errors),
+    );
+    (status, output, fs::read_to_string(errors).unwrap())
 }
 
 /// Runs zerotrust at a false terminal with its standard output on the screen, and gives the
@@ -3003,7 +3026,7 @@ fn run_at_terminal_with(
 /// screen. Thus the text shows which of them wrote first.
 #[cfg(unix)]
 fn screen_at_terminal(project: &Path, args: &[&str], answer: &str) -> (i32, String) {
-    terminal(project, args, answer, &[], &|| (), true)
+    terminal(project, args, answer, &[], &|| (), true, None)
 }
 
 /// Does the work of `run_at_terminal_with` and of `screen_at_terminal`.
@@ -3015,6 +3038,7 @@ fn terminal(
     variables: &[(&str, &Path)],
     at_question: &dyn Fn(),
     on_screen: bool,
+    errors: Option<&Path>,
 ) -> (i32, String) {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
@@ -3035,6 +3059,11 @@ fn terminal(
     let to = match on_screen {
         true => String::new(),
         false => format!(" > {}", quote(out_text)),
+    };
+    // With `errors`, the error output of zerotrust goes into that file.
+    let to = match errors {
+        Some(file) => format!("{to} 2> {}", quote(file.to_str().unwrap())),
+        None => to,
     };
     let line = format!("{}{to}; echo $? > {}", words.join(" "), quote(status_text));
     // The `script` of Linux and the `script` of macOS take their arguments in a different order.
@@ -3929,9 +3958,9 @@ fn stops(project: &Path) -> usize {
 /// argument with no change, an empty environment, no input, and the project folder as the
 /// working folder. It runs `stop` before `execute` and after each command. It makes the folder of the
 /// outputs, and it counts the files and the bytes there: here the two numbers are at the
-/// limits. What the submission prints is not on the screen: zerotrust runs at the false
-/// terminal here, and the screen has each line that zerotrust, `ssh-keygen`, or a command
-/// writes to its output or to its error output. The anchor has no lock after the validation.
+/// limits. What the submission prints is not in the output of zerotrust, and not in its error
+/// output: zerotrust runs at the false terminal here, and each of its two outputs goes into
+/// a file. The anchor has no lock after the validation.
 #[cfg(unix)]
 #[test]
 fn validate_starts_execute_as_the_policy_gives_it_and_counts_the_outputs() {
@@ -3946,19 +3975,11 @@ fn validate_starts_execute_as_the_policy_gives_it_and_counts_the_outputs() {
     let (anchor_text, key_text) = (anchor.to_str().unwrap(), key.to_str().unwrap());
     let args = ["validate", "--anchor", anchor_text, "--key", key_text];
     let mark = [("ZT_MARK", Path::new("a value of the owner"))];
-    let (status, screen) = terminal(&project, &args, passphrase(), &mark, &|| (), true);
-    let screen = key_word(&key, &screen);
-    // The lines of zerotrust before the question of `ssh-keygen`, and its last line.
+    let (status, output, errors) = streams_at_terminal(&project, &args, passphrase(), &mark);
     let files = "Submission files: 1. Output files: 3, 43 bytes.\n";
-    let lines = format!("{files}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n");
-    assert!(screen.starts_with(&lines), "{screen}");
-    // The question of `ssh-keygen` is between the line `APPROVE` and the last line.
-    assert!(screen.contains(APPROVE), "{screen}");
-    let last = "ACCEPTED certificate 2 seal 1 KEY\n";
-    assert!(screen.ends_with(last), "{screen}");
-    // Only the line of the certificate starts with `PASS` or with the word of an outcome.
-    let verdict = |line: &&str| line.starts_with("PASS") || line.starts_with("ACCEPTED");
-    assert_eq!(screen.lines().filter(verdict).count(), 1, "{screen}");
+    let expected = judged(files, "8 bytes. score 1\\n", "ACCEPTED");
+    assert_eq!(key_word(&key, &output), expected);
+    assert_eq!(errors, "");
     assert_eq!(status, 0);
     let read = |file: &str| fs::read_to_string(project.join("outputs").join(file)).unwrap();
     assert_eq!(read("arguments.txt"), "--volume=./data:/work/data:ro\n");
@@ -5049,9 +5070,10 @@ fn verify_seal_and_validate_use_the_seal_that_a_newest_certificate_names() {
 /// `verify`, `seal`, and `validate` examine a newest certificate (SPEC.md, decision 10). Its
 /// signature must be good for the key of the anchor, for the text with its number and with
 /// the hash of the seal before it. Here the anchor has one or two certificates, and then one
-/// thing changes: the text of the newest certificate, its signature, its number (a copy of
-/// certificate 2 at the number 3), or the file `seal` of the certificate before it. `verify`
-/// and `validate` give FAIL, `seal` gives ERROR, and no command of the policy runs.
+/// thing changes: the text of the newest certificate, its signature, its file `work`, its
+/// file `measurement`, its number (a copy of certificate 2 at the number 3), or the file
+/// `seal` of the certificate before it. `verify` and `validate` give FAIL, `seal` gives ERROR,
+/// and no command of the policy runs.
 #[test]
 fn a_newest_certificate_that_is_not_good_gives_fail() {
     let copy = |anchor: &Path, from: &str, to: &str| {
@@ -5060,6 +5082,8 @@ fn a_newest_certificate_that_is_not_good_gives_fail() {
     for (name, validations, newest) in [
         ("text", 1, 2),
         ("signature", 1, 2),
+        ("work", 1, 2),
+        ("measurement", 1, 2),
         ("number", 1, 3),
         ("before", 2, 3),
     ] {
@@ -5078,6 +5102,11 @@ fn a_newest_certificate_that_is_not_good_gives_fail() {
                 fs::write(anchor.join("seals/2/certificate"), text).unwrap();
             }
             "signature" => copy(&anchor, "seals/1/seal", "seals/2/seal"),
+            // One more byte in a file that the text of the certificate names by its hash.
+            "work" | "measurement" => {
+                let bytes = [entry(&anchor, 2, name).as_bytes(), b"x"].concat();
+                fs::write(anchor.join("seals/2").join(name), bytes).unwrap();
+            }
             "number" => {
                 fs::create_dir(anchor.join("seals/3")).unwrap();
                 for file in ["certificate", "measurement", "seal", "work"] {
@@ -5237,51 +5266,143 @@ fn the_manifest_of_a_certificate_has_its_files_in_byte_order_of_the_path() {
     assert_eq!(entry(&anchor, 3, "work"), work);
 }
 
-/// A certificate has one form: a type with a format version, and the numbers as zerotrust
-/// writes them. A different form is not good, also with the signature of the owner: this
-/// version does not use a certificate that it cannot read. Here the test makes each
-/// certificate by hand, with the key of the owner and the real `ssh-keygen`. The certificate
-/// in the form of zerotrust is good, and `verify` uses the seal that it names. The others
-/// have a different format version, or a seal number that is not a number below their number
-/// in its one form.
+/// The SHA-256 of a file with no bytes, from `shasum -a 256`.
+const NONE_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Puts a certificate at a number of the anchor by hand: the files `work` and `measurement`
+/// with no bytes, this text, and the signature of the owner for the text. The signature is
+/// from the real `ssh-keygen`, and the real `ssh-keygen` accepts it.
+fn certificate_by_hand(anchor: &Path, number: u64, text: &str) {
+    let folder = anchor.join(format!("seals/{number}"));
+    fs::create_dir(&folder).unwrap();
+    for file in ["work", "measurement"] {
+        fs::write(folder.join(file), "").unwrap();
+    }
+    let file = folder.join("certificate");
+    fs::write(&file, text).unwrap();
+    sign_file_by_hand(anchor, number, &file, &owner_key(anchor), NAMESPACE);
+    assert!(real_ssh_keygen_accepts(anchor, &folder.join("seal"), &file));
+}
+
+/// The seven lines of the text of a good certificate, for files with no bytes.
+fn lines_by_hand(anchor: &Path, number: u64, seal: u64, outcome: &str) -> Vec<String> {
+    let before = sha256_of(&anchor.join(format!("seals/{}/seal", number - 1)));
+    vec![
+        "zerotrust certificate 1".to_string(),
+        format!("number {number}"),
+        format!("seal {seal}"),
+        format!("work {NONE_HASH}"),
+        format!("measurement {NONE_HASH}"),
+        format!("outcome {outcome}"),
+        format!("before {before}"),
+    ]
+}
+
+/// The line of `verify` for a certificate that is not good.
+fn bad_certificate(number: u64) -> (i32, String) {
+    let end = "the signature is not good for the key of the anchor";
+    (1, format!("FAIL certificate {number}: {end}\n"))
+}
+
+/// A certificate has one form: seven lines in one order, with a type and a format version,
+/// numbers as zerotrust writes them, the hashes of its two files, and one of the three
+/// outcomes. A different form is not good, also with the signature of the owner: this version
+/// does not use a certificate that it cannot read. Here the test makes each certificate by
+/// hand, with the key of the owner and the real `ssh-keygen`. The certificate in the form of
+/// zerotrust is good, and `verify` uses the seal that it names. Each other certificate has
+/// one change of its text.
 #[test]
 fn a_certificate_in_a_different_form_gives_fail_also_with_the_signature_of_the_owner() {
-    // The SHA-256 of a file with no bytes, from `shasum -a 256`.
-    let none = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    let cases = [
-        ("good", "1", "1", 0),
-        ("version", "2", "1", 1),
-        ("itself", "1", "2", 1),
-        ("above", "1", "3", 1),
-        ("zero", "1", "0", 1),
-        ("form", "1", "01", 1),
+    type Change = fn(&mut Vec<String>);
+    let cases: [(&str, Change); 15] = [
+        ("good", |_| ()),
+        ("version", |lines| {
+            lines[0] = "zerotrust certificate 2".into()
+        }),
+        ("itself", |lines| lines[2] = "seal 2".into()),
+        ("above", |lines| lines[2] = "seal 3".into()),
+        ("zero", |lines| lines[2] = "seal 0".into()),
+        ("form", |lines| lines[2] = "seal 01".into()),
+        ("outcome", |lines| lines[5] = "outcome PASSED".into()),
+        ("cause", |lines| lines[5] = "outcome INCOMPLETE".into()),
+        ("no_outcome", |lines| drop(lines.remove(5))),
+        ("more", |lines| lines.insert(6, "more text".into())),
+        ("two_times", |lines| lines.insert(3, "seal 1".into())),
+        ("order", |lines| lines.swap(3, 4)),
+        ("work", |lines| {
+            lines[3] = format!("work {}", "0".repeat(64))
+        }),
+        ("measurement", |lines| {
+            lines[4] = format!("measurement {}", "0".repeat(64))
+        }),
+        ("end", |lines| lines.push("more text".into())),
     ];
-    for (name, version, seal, status) in cases {
+    for (name, change) in cases {
         let (project, anchor) = sealed_iris_project(&format!("certificate_form_{name}"));
-        let folder = anchor.join("seals/2");
-        fs::create_dir(&folder).unwrap();
-        for file in ["work", "measurement"] {
-            fs::write(folder.join(file), "").unwrap();
-        }
-        let before = sha256_of(&anchor.join("seals/1/seal"));
-        let text = format!(
-            "zerotrust certificate {version}\nnumber 2\nseal {seal}\nwork {none}\nmeasurement {none}\noutcome ACCEPTED\nbefore {before}\n"
-        );
-        let file = folder.join("certificate");
-        fs::write(&file, text).unwrap();
-        sign_file_by_hand(&anchor, 2, &file, &owner_key(&anchor), NAMESPACE);
-        assert!(real_ssh_keygen_accepts(
-            &anchor,
-            &folder.join("seal"),
-            &file
-        ));
-        let line = match status {
-            0 => format!(
-                "PASS seal 1 {}\n",
-                real_fingerprint(&anchor.join("key.pub"))
-            ),
-            _ => "FAIL certificate 2: the signature is not good for the key of the anchor\n".into(),
+        let mut lines = lines_by_hand(&anchor, 2, 1, "ACCEPTED");
+        change(&mut lines);
+        certificate_by_hand(&anchor, 2, &format!("{}\n", lines.join("\n")));
+        let fingerprint = real_fingerprint(&anchor.join("key.pub"));
+        let expected = match name {
+            "good" => (0, format!("PASS seal 1 {fingerprint}\n")),
+            _ => bad_certificate(2),
         };
-        assert_eq!(verify(&project, &anchor), (status, line), "{name}");
+        assert_eq!(verify(&project, &anchor), expected, "{name}");
     }
+    // The outcome of a validation that is not complete has a cause: that form is good also.
+    let (project, anchor) = sealed_iris_project("certificate_form_incomplete");
+    let lines = lines_by_hand(&anchor, 2, 1, "INCOMPLETE: `evaluate` had the status 3");
+    certificate_by_hand(&anchor, 2, &format!("{}\n", lines.join("\n")));
+    assert_eq!(verify(&project, &anchor).0, 0);
+    // A text with no line end after its last line is not the text that zerotrust writes.
+    let (project, anchor) = sealed_iris_project("certificate_form_no_end");
+    let lines = lines_by_hand(&anchor, 2, 1, "ACCEPTED");
+    certificate_by_hand(&anchor, 2, &lines.join("\n"));
+    assert_eq!(verify(&project, &anchor), bad_certificate(2));
+}
+
+/// The seal that a certificate names must be the newest seal before it. Here the anchor has
+/// the seals 1 and 2, and the data agrees with seal 1 only. A certificate 3 with the
+/// signature of the owner names seal 1: it is not good, and `verify` does not go back to
+/// seal 1. A certificate 3 that names seal 2 is good, and `verify` compares the data with
+/// seal 2.
+#[test]
+fn a_certificate_that_names_a_seal_that_is_not_the_newest_seal_gives_fail() {
+    for (name, named) in [("old", 1), ("newest", 2)] {
+        let (project, anchor) = sealed_iris_project(&format!("certificate_names_{name}"));
+        let data = project.join("data/iris.data");
+        fs::copy("tests/data/bezdekIris.data", &data).unwrap();
+        assert_eq!(seal(&project, &anchor).0, 0);
+        fs::copy("tests/data/iris.data", &data).unwrap();
+        let lines = lines_by_hand(&anchor, 3, named, "ACCEPTED");
+        certificate_by_hand(&anchor, 3, &format!("{}\n", lines.join("\n")));
+        let expected = match named {
+            1 => bad_certificate(3),
+            _ => (1, "FAIL data/iris.data: changed, block 1\n".to_string()),
+        };
+        assert_eq!(verify(&project, &anchor), expected, "{name}");
+    }
+}
+
+/// The newest number of the anchor must stay the same thing to the end of a validation: its
+/// file `seal` keeps its bytes. Here the anchor has a certificate 2 with the outcome
+/// `REJECTED`, which the test made by hand. During `evaluate`, a different certificate 2
+/// comes into its place: it has the outcome `ACCEPTED`, and the owner signed it also. Each
+/// of the two is good for `verify`. zerotrust finds the change, and it adds no certificate.
+#[test]
+fn a_different_newest_certificate_during_the_validation_gives_no_judgment() {
+    let evaluate = "/bin/cp ../other/certificate ../other/seal ../anchor/seals/2/\n\
+        echo \"score 1\"";
+    let (project, anchor) = judge_project("validate_anchor_other", evaluate, "");
+    let text = |outcome: &str| format!("{}\n", lines_by_hand(&anchor, 2, 1, outcome).join("\n"));
+    // The second certificate comes first: its files go into the folder `other`.
+    certificate_by_hand(&anchor, 2, &text("ACCEPTED"));
+    fs::rename(anchor.join("seals/2"), anchor.with_file_name("other")).unwrap();
+    certificate_by_hand(&anchor, 2, &text("REJECTED"));
+    assert_eq!(verify(&project, &anchor).0, 0);
+    let expected = format!("{ONE_ANSWER}{}", no_certificate("evaluate"));
+    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(entry(&anchor, 2, "certificate"), text("ACCEPTED"));
+    assert_eq!(verify(&project, &anchor).0, 0);
+    assert!(!anchor.join("seals/3").exists() && !anchor.join("new").exists());
 }
