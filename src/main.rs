@@ -545,9 +545,10 @@ fn validate(flag: Option<&str>) -> Result<ExitCode, String> {
     // folder there is the lock of a different command, and zerotrust does not remove it. It
     // removes only an empty folder: it deletes no file that a different program wrote. A
     // program that can write the anchor can change the folder after zerotrust examined it.
-    let lock = fs::File::open(&new);
+    let fail = |e| format!("cannot open the lock `{}`: {e}. Delete it.", new.display());
+    let lock = fs::File::open(&new).map_err(fail)?;
     let number = |data: Option<fs::Metadata>| data.map(|data| (data.dev(), data.ino()));
-    let made = || number(lock.as_ref().ok().and_then(|lock| lock.metadata().ok()));
+    let made = || number(lock.metadata().ok());
     let held = || made().is_some() && made() == number(fs::symlink_metadata(&new).ok());
     let result = judge(&anchor, &held);
     // A lock that stays stops each `seal` and each `validate`: the owner must know it.
@@ -608,9 +609,13 @@ fn judge(anchor: &Path, held: &dyn Fn() -> bool) -> Result<ExitCode, String> {
         let most = (seen.0.0, u64::try_from(seen.0.1).unwrap_or(u64::MAX));
         Ok(plain(folder, most)? == seen.0 && hashes(folder)? == seen.1)
     };
-    // zerotrust has its lock, and the seal of the validation is the newest seal. A program
-    // that can write the anchor can go around a lock: thus zerotrust reads the number again.
-    let anchored = || Ok::<bool, String>(held() && anchor::newest(anchor)? == number);
+    // zerotrust has its lock, and the anchor is as it was at the start. A program that can
+    // write the anchor can go around a lock. Thus zerotrust reads the anchor again, as `verify`
+    // reads it: the number of the newest seal, the key, and the seal with its signature.
+    let anchored = || -> Result<bool, String> {
+        let same = anchor::newest(anchor)? == number && anchor_key(anchor)? == key;
+        Ok(held() && same && read_seal(anchor, number, &key)?.as_ref() == Some(&sealed))
+    };
     // Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10).
     if run(&stop, seconds, None)? != Ok(0) {
         return Err("`stop` did not end with the status 0. No submission ran. Examine the command `stop` of the policy.".into());
@@ -630,7 +635,7 @@ fn judge(anchor: &Path, held: &dyn Fn() -> bool) -> Result<ExitCode, String> {
         );
     }
     if !anchored()? {
-        return Err("the lock or the seals of the anchor changed while `stop` ran. No submission ran. Run `validate` again.".into());
+        return Err("the anchor changed while `stop` ran. No submission ran. Run `verify`, and then run `validate` again.".into());
     }
     let made = outputs.trim_end_matches('/');
     manifest::make(made, project.dev())?;
@@ -664,7 +669,7 @@ fn judge(anchor: &Path, held: &dyn Fn() -> bool) -> Result<ExitCode, String> {
             let agrees = compare(number, &sealed, "~").map(|rules| rules.is_some());
             cause(agrees, "the policy or a protected file", command)
                 .or_else(|| cause(same(&submission, &work), "the submission", command))
-                .or_else(|| cause(anchored(), "the lock or the seals of the anchor", command))
+                .or_else(|| cause(anchored(), "the anchor", command))
         };
         if let Some(cause) = after("execute") {
             break 'judged Err(cause);
@@ -705,7 +710,9 @@ fn judge(anchor: &Path, held: &dyn Fn() -> bool) -> Result<ExitCode, String> {
             break 'judged Err(cause);
         }
         let unchanged = results.and_then(|seen| same(&outputs, &seen));
-        if let Some(cause) = cause(unchanged, "the outputs", "evaluate") {
+        // The anchor comes last again: no long examination is between it and the judgment.
+        let last = || cause(anchored(), "the anchor", "evaluate");
+        if let Some(cause) = cause(unchanged, "the outputs", "evaluate").or_else(last) {
             break 'judged Err(cause);
         }
         // The evaluation of the owner is the judge: the status 0 and the status 10 are its
