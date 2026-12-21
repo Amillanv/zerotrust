@@ -108,6 +108,24 @@ pub fn text(number: u64, policy: &[u8], manifest: &[u8], before: Option<&[u8]>) 
     )
 }
 
+/// Gives the text that the owner signs for one certificate (SPEC.md, "Certificate"): the type
+/// and the format version, its number, the number of its seal, the hashes of the files `work`
+/// and `measurement`, the outcome, and the hash of the seal file before it. This text is a
+/// file of the certificate: no other file has the outcome.
+pub fn certificate(
+    numbers: (u64, u64),
+    work: &[u8],
+    measurement: &[u8],
+    outcome: &str,
+    before: &[u8],
+) -> String {
+    let (number, seal) = numbers;
+    let (work, measurement, before) = (sha256(work), sha256(measurement), sha256(before));
+    format!(
+        "zerotrust certificate 1\nnumber {number}\nseal {seal}\nwork {work}\nmeasurement {measurement}\noutcome {outcome}\nbefore {before}\n"
+    )
+}
+
 /// The only program that zerotrust runs (SPEC.md, decision 9). zerotrust does not use the
 /// PATH, and it has no flag and no variable for a different program: an agent can write a
 /// folder of the PATH, and that program would get the key file and the passphrase.
@@ -142,7 +160,7 @@ pub fn has_no_passphrase(key_file: &str) -> Result<bool, String> {
 /// Reads the status of that run. A run that a signal stopped has no status and gave no
 /// answer. That is an error: it does not show a passphrase (SPEC.md, principle 2).
 fn answer(code: Option<i32>) -> Result<bool, String> {
-    let stopped = "zerotrust added no seal: `ssh-keygen` did not end its check of the key. Run `zerotrust seal` again.";
+    let stopped = "zerotrust added nothing to the anchor: `ssh-keygen` did not end its check of the key. Run the command again.";
     Ok(code.ok_or(stopped)? == 0)
 }
 
@@ -182,10 +200,10 @@ fn signature(
     // A program that ends before it reads the text gives a write error. The real `ssh-keygen`
     // then ends with a bad status, and the lines above say so. A program with a good status
     // that did not read the text did not sign it. The status comes first: thus this result
-    // and the check of the signature both say that zerotrust added no seal.
+    // and the check of the signature both say that zerotrust added nothing to the anchor.
     if !matches!(given, Some(Ok(()))) {
         return Err(format!(
-            "zerotrust added no seal: `ssh-keygen` ended with a good status, but it did not read the text of the seal. Examine `{SSH_KEYGEN}`."
+            "zerotrust added nothing to the anchor: `ssh-keygen` ended with a good status, but it did not read the text. Examine `{SSH_KEYGEN}`."
         ));
     }
     Ok(output)
@@ -271,7 +289,9 @@ mod tests {
     #[test]
     fn a_check_of_the_passphrase_that_did_not_end_is_an_error() {
         assert_eq!((answer(Some(0)), answer(Some(255))), (Ok(true), Ok(false)));
-        assert!(answer(None).is_err_and(|e| e.starts_with("zerotrust added no seal: ")));
+        assert!(
+            answer(None).is_err_and(|e| e.starts_with("zerotrust added nothing to the anchor: "))
+        );
         assert!(has_no_passphrase("\0").is_err_and(|e| e.starts_with("cannot run ")));
     }
 
@@ -311,6 +331,21 @@ mod tests {
         assert_eq!((shown.status.code(), shown.stdout), (Some(0), Vec::new()));
     }
 
+    /// The text of a certificate has seven lines in one order: the type with the format
+    /// version, the number, the number of the seal, the hash of the file `work`, the hash of
+    /// the measurement, the outcome, and the hash of the seal file before it. The two hashes
+    /// here are from `shasum -a 256`, for `abc` and for no bytes.
+    #[test]
+    fn the_text_of_a_certificate_has_seven_lines_in_one_order() {
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let none = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let text = certificate((3, 2), b"abc", b"", "INCOMPLETE: a cause", b"abc");
+        let lines = format!(
+            "zerotrust certificate 1\nnumber 3\nseal 2\nwork {abc}\nmeasurement {none}\noutcome INCOMPLETE: a cause\nbefore {abc}\n"
+        );
+        assert_eq!(text, lines);
+    }
+
     /// A failed write is never a signature, also when `ssh-keygen` ends with a good status.
     /// This test is here and not in `tests/`: no test with a real program can make the write
     /// fail at each run, because that depends on which program is faster.
@@ -318,7 +353,7 @@ mod tests {
     fn a_failed_write_with_a_good_status_is_not_a_signature() {
         let failed = || Some(Err(Error::from(ErrorKind::BrokenPipe)));
         let bytes = b"bytes".to_vec();
-        let none = "zerotrust added no seal: `ssh-keygen` ended";
+        let none = "zerotrust added nothing to the anchor: `ssh-keygen` ended";
         let error = signature(true, failed(), bytes.clone()).unwrap_err();
         assert!(error.starts_with(none), "{error}");
         // No input to write to is the same.

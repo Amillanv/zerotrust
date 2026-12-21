@@ -106,11 +106,12 @@ pub fn begin(anchor: &Path) -> Result<PathBuf, String> {
     Ok(new)
 }
 
-/// The error for a part of the work folder that is not what `seal` wrote. It names the path.
-/// It does not say that it knows the cause.
+/// The error for a part of the work folder that is not what zerotrust wrote. It names the
+/// path. It does not say that it knows the cause. `seal` and `validate` use the work folder:
+/// thus the words are for the two commands.
 fn changed(path: &Path) -> String {
     format!(
-        "zerotrust added no seal: `{}` in the anchor is not what `seal` wrote. If a different program writes into the anchor, stop it. Then run `zerotrust seal` again.",
+        "zerotrust added nothing to the anchor: `{}` is not what zerotrust wrote. If a different program writes into the anchor, stop it. Then run the command again.",
         path.display()
     )
 }
@@ -121,7 +122,7 @@ fn failed(what: &str, path: &Path, e: &std::io::Error) -> String {
         // An absent file, or a name that is there before the write, is a change of the folder.
         ErrorKind::NotFound | ErrorKind::AlreadyExists => changed(path),
         _ => format!(
-            "zerotrust added no seal: cannot {what} `{}`: {e}. Repair the cause, and then run `zerotrust seal` again.",
+            "zerotrust added nothing to the anchor: cannot {what} `{}`: {e}. Repair the cause, and then run the command again.",
             path.display()
         ),
     }
@@ -156,17 +157,17 @@ pub fn write(new: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 
 /// Examines the work folder before it gets its number. `seal` waits for the passphrase after
 /// it writes the first files, and a program that can write the anchor can change the folder
-/// in that time. The folder must be a folder, and each file must be a file with the bytes of
-/// the new seal. A link is not one of them.
+/// in that time. The folder must be a folder with these files and no other thing, and each
+/// file must be a file with these bytes. A link is not one of them.
 ///
 /// This reads one file after the other. It shows that each file was good when zerotrust read
 /// it. It does not show more: a program that can write the anchor can change a file after
-/// that read, or after `seal` ends. `verify` finds such a change.
-pub fn examine(new: &Path, policy: &[u8], manifest: &[u8], seal: &[u8]) -> Result<(), String> {
+/// that read, or after the command ends. `verify` finds such a change.
+pub fn examine(new: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
     if !kind(new)?.is_dir() {
         return Err(changed(new));
     }
-    for (name, bytes) in [("policy", policy), ("manifest", manifest), ("seal", seal)] {
+    for &(name, bytes) in files {
         let path = new.join(name);
         if !kind(&path)?.is_file() {
             return Err(changed(&path));
@@ -182,7 +183,12 @@ pub fn examine(new: &Path, policy: &[u8], manifest: &[u8], seal: &[u8]) -> Resul
             return Err(changed(&path));
         }
     }
-    Ok(())
+    // One more thing in the folder is not what zerotrust wrote: it gets no number.
+    let things = fs::read_dir(new).map_err(|e| failed("read", new, &e))?;
+    match things.count() == files.len() {
+        true => Ok(()),
+        false => Err(changed(new)),
+    }
 }
 
 /// Gives the work folder its number in one step. Thus a folder with a number is always
@@ -204,12 +210,23 @@ pub fn key(anchor: &Path) -> Result<String, String> {
     fs::read_to_string(&path).map_err(|e| format!("cannot read `{}`: {e}.", path.display()))
 }
 
-/// Reads the bytes of one file of a seal. They are not text before the signature is good.
+/// Reads the text of a certificate: the file `certificate` of the folder with this number. A
+/// seal has no such file, and gives `None`.
+pub fn certificate(anchor: &Path, number: u64) -> Result<Option<Vec<u8>>, String> {
+    let file = anchor.join(format!("seals/{number}/certificate"));
+    match is_folder(&file)? {
+        Some(_) => read(anchor, number, "certificate").map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Reads the bytes of one file of a seal or of a certificate. They are not text before the
+/// signature is good.
 pub fn read(anchor: &Path, number: u64, name: &str) -> Result<Vec<u8>, String> {
     let path = anchor.join("seals").join(number.to_string()).join(name);
     // No link in the anchor, as in `newest`. An absent file gives the error below.
     is_folder(&path)?;
-    let end = format!("Seal {number} is not complete.");
+    let end = format!("`seals/{number}` of the anchor is not complete.");
     fs::read(&path).map_err(|e| format!("cannot read `{}`: {e}. {end}", path.display()))
 }
 
@@ -219,10 +236,13 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    /// The start of the error for a part of the work folder that is not what `seal` wrote.
+    /// The start of the error for a part of the work folder that is not what zerotrust wrote.
     fn not_written(path: &Path) -> String {
-        let end = "in the anchor is not what `seal` wrote.";
-        format!("zerotrust added no seal: `{}` {end}", path.display())
+        let end = "is not what zerotrust wrote.";
+        format!(
+            "zerotrust added nothing to the anchor: `{}` {end}",
+            path.display()
+        )
     }
 
     /// Makes a work folder for one test, with the three files as `seal` writes them.
@@ -240,7 +260,12 @@ mod tests {
 
     /// Examines a folder for the bytes that `work_folder` writes.
     fn examined(new: &Path) -> Result<(), String> {
-        examine(new, b"the policy", b"the manifest", b"the seal")
+        let files: [(&str, &[u8]); 3] = [
+            ("policy", b"the policy"),
+            ("manifest", b"the manifest"),
+            ("seal", b"the seal"),
+        ];
+        examine(new, &files)
     }
 
     /// `examine` reads each of the three files. These tests are here and not in `tests/`: no
@@ -271,6 +296,14 @@ mod tests {
             // difference above.
             assert_eq!(examined(&new), Ok(()));
         }
+        // One more file, or one more folder, is not what zerotrust wrote: it gets no number.
+        fs::write(new.join("more"), b"").unwrap();
+        assert!(examined(&new).is_err_and(|error| error.starts_with(&not_written(&new))));
+        fs::remove_file(new.join("more")).unwrap();
+        fs::create_dir(new.join("more")).unwrap();
+        assert!(examined(&new).is_err_and(|error| error.starts_with(&not_written(&new))));
+        fs::remove_dir(new.join("more")).unwrap();
+        assert_eq!(examined(&new), Ok(()));
         fs::remove_dir_all(new.parent().unwrap()).unwrap();
     }
 
@@ -287,13 +320,13 @@ mod tests {
         // A path below a file gives a read error that is not "absent".
         let below = new.join("policy").join("new");
         let start = format!(
-            "zerotrust added no seal: cannot read `{}`: ",
+            "zerotrust added nothing to the anchor: cannot read `{}`: ",
             below.display()
         );
         let error = examined(&below).unwrap_err();
         assert!(error.starts_with(&start), "{error}");
         assert!(
-            error.ends_with("Repair the cause, and then run `zerotrust seal` again."),
+            error.ends_with("Repair the cause, and then run the command again."),
             "{error}"
         );
         assert!(!error.contains("different program"), "{error}");

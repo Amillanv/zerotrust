@@ -1,7 +1,7 @@
 //! Tests of the command line. They run the real program.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -56,10 +56,11 @@ fn run(dir: &Path, args: &[&str]) -> (i32, String) {
 
 /// As `run`, and the variable ZEROTRUST_ANCHOR has this value, or is not set.
 fn run_with_variable(dir: &Path, args: &[&str], anchor: Option<&Path>) -> (i32, String) {
-    // `ssh-keygen` asks for the passphrase of a key file. Thus `seal` and `verify` with a key
-    // file run at a false terminal, and the test types the passphrase of `make_key` there.
+    // `ssh-keygen` asks for the passphrase of a key file. Thus `seal`, `verify`, and `validate`
+    // with a key file run at a false terminal, and the test types the passphrase of `make_key`
+    // there.
     #[cfg(unix)]
-    if matches!(args.first(), Some(&"seal" | &"verify")) && args.contains(&"--key") {
+    if matches!(args.first(), Some(&"seal" | &"verify" | &"validate")) && args.contains(&"--key") {
         let variable = anchor.map(|path| ("ZEROTRUST_ANCHOR", path));
         let variables: Vec<(&str, &Path)> = variable.into_iter().collect();
         return run_at_terminal_with(dir, args, passphrase(), &variables, &|| ());
@@ -142,8 +143,14 @@ fn text_by_hand(anchor: &Path, number: u64) -> PathBuf {
 /// Makes the file `seal` of one seal by hand, with the real `ssh-keygen`. Thus it is a second
 /// opinion on the text and on the signature.
 fn sign_by_hand(anchor: &Path, number: u64, key: &Path, namespace: &str) {
-    let folder = anchor.join(format!("seals/{number}"));
     let file = text_by_hand(anchor, number);
+    sign_file_by_hand(anchor, number, &file, key, namespace);
+}
+
+/// Signs a file with a text by hand, with the real `ssh-keygen`, and puts the signature into
+/// the file `seal` of the folder with this number.
+fn sign_file_by_hand(anchor: &Path, number: u64, file: &Path, key: &Path, namespace: &str) {
+    let folder = anchor.join(format!("seals/{number}"));
     let _ = fs::remove_file(file.with_extension("sig"));
     // This `ssh-keygen` is the work of the test, not of zerotrust. A small program gives it
     // the passphrase from a variable: no file has the passphrase.
@@ -157,7 +164,7 @@ fn sign_by_hand(anchor: &Path, number: u64, key: &Path, namespace: &str) {
     let signed = Command::new(SSH_KEYGEN)
         .args(["-Y", "sign", "-n", namespace, "-f"])
         .arg(key)
-        .arg(&file)
+        .arg(file)
         .env("SSH_ASKPASS", &ask)
         .env("SSH_ASKPASS_REQUIRE", "force")
         .env("ZT_PASSPHRASE", passphrase())
@@ -2754,7 +2761,7 @@ fn seal_adds_no_seal_if_the_work_folder_changed_while_ssh_keygen_ran() {
             approve_line(2)
         );
         let error = format!(
-            "ERROR zerotrust added no seal: `{}` in the anchor is not what `seal` wrote. If a different program writes into the anchor, stop it. Then run `zerotrust seal` again.\n",
+            "ERROR zerotrust added nothing to the anchor: `{}` is not what zerotrust wrote. If a different program writes into the anchor, stop it. Then run the command again.\n",
             anchor.join(named).display()
         );
         assert_eq!(output, format!("{block}{error}"), "{case}");
@@ -3810,21 +3817,41 @@ fn a_section_validate_that_is_not_in_the_subset_gives_error() {
     assert!(output.starts_with("ERROR no anchor"), "{output}");
 }
 
-/// The last line of `validate` in this version: it gives the outcome, but it makes no
-/// certificate. The status 0 is only for a validation that is complete (SPEC.md, principle 2).
-const NO_CERTIFICATE: &str =
-    "ERROR zerotrust made no certificate: this version of `validate` does not sign an outcome.\n";
+/// The line of `validate` before the question of `ssh-keygen`, for the first certificate of
+/// an anchor with one seal: it says what the passphrase approves.
+const APPROVE: &str = "To approve certificate 2 of seal 1, give your passphrase. To stop, press Enter with no passphrase.\n";
 
-/// The output of `validate` for a validation that is not complete, with this cause.
+/// The last two lines of `validate` for the first certificate of an anchor with one seal:
+/// the line `APPROVE`, and the line of the certificate. That line has the outcome, the number
+/// of the certificate, the number of its seal, and the fingerprint of the key. `validate` of
+/// the tests puts the word `KEY` in the place of the fingerprint.
+fn certificate(outcome: &str) -> String {
+    format!("{APPROVE}{outcome} certificate 2 seal 1 KEY\n")
+}
+
+/// The output of `validate` for a validation that is not complete, with this cause. The owner
+/// signs a certificate for it (SPEC.md, the row of Stage 3), and the status is 11.
 fn incomplete(cause: &str) -> String {
-    format!("Outcome: INCOMPLETE: {cause}\n{NO_CERTIFICATE}")
+    format!(
+        "Outcome: INCOMPLETE: {cause}\n{}",
+        certificate("INCOMPLETE")
+    )
 }
 
 /// The output of `validate` for a validation with a judgment: the line of the files, the
-/// line of the measurement, and the outcome. No line starts with the word of an outcome: only
-/// a certificate gives such a line.
+/// line of the measurement, the outcome, and the line of the certificate. Only that last
+/// line starts with the word of an outcome.
 fn judged(files: &str, measurement: &str, outcome: &str) -> String {
-    format!("{files}Measurement: {measurement}\nOutcome: {outcome}\n{NO_CERTIFICATE}")
+    let last = certificate(outcome);
+    format!("{files}Measurement: {measurement}\nOutcome: {outcome}\n{last}")
+}
+
+/// The output of `validate` when the anchor is not as it was at the start: zerotrust gives
+/// the cause, it asks for no passphrase, and it adds no certificate. The status is 2.
+fn no_certificate(command: &str) -> String {
+    format!(
+        "Outcome: INCOMPLETE: the anchor changed during `{command}`\nERROR zerotrust added no certificate: the anchor is not as it was at the start of the validation. Run `verify`, and then run `validate` again.\n"
+    )
 }
 
 /// The line of the files for a project of `judge_project`: one file of the submission, and
@@ -3877,9 +3904,19 @@ fn scripts_project(name: &str, limits: [u64; 3], scripts: [&str; 3]) -> (PathBuf
     (project, anchor)
 }
 
-/// Runs `validate` with the anchor as a flag.
+/// Runs `validate` with the anchor and the key of the owner as flags, at the false terminal.
+/// Each test has a different key. Thus the fingerprint of the key of the owner becomes the
+/// word `KEY` in the output: a different fingerprint stays, and the test finds it.
 fn validate(project: &Path, anchor: &Path) -> (i32, String) {
-    run(project, &["validate", "--anchor", anchor.to_str().unwrap()])
+    let key = owner_key(anchor);
+    let (anchor, file) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+    let (status, output) = run(project, &["validate", "--anchor", anchor, "--key", file]);
+    (status, key_word(&key, &output))
+}
+
+/// Puts the word `KEY` in the place of the fingerprint of a key in an output.
+fn key_word(key: &Path, output: &str) -> String {
+    output.replace(&real_fingerprint(&key.with_extension("pub")), "KEY")
 }
 
 /// Gives the number of times that `stop` ran in a project of `box_project`.
@@ -3892,8 +3929,10 @@ fn stops(project: &Path) -> usize {
 /// argument with no change, an empty environment, no input, and the project folder as the
 /// working folder. It runs `stop` before `execute` and after each command. It makes the folder of the
 /// outputs, and it counts the files and the bytes there: here the two numbers are at the
-/// limits. What the submission prints is not in the output of zerotrust, and not in its error
-/// output. The anchor has no lock after the validation.
+/// limits. What the submission prints is not on the screen: zerotrust runs at the false
+/// terminal here, and the screen has each line that zerotrust, `ssh-keygen`, or a command
+/// writes to its output or to its error output. The anchor has no lock after the validation.
+#[cfg(unix)]
 #[test]
 fn validate_starts_execute_as_the_policy_gives_it_and_counts_the_outputs() {
     let execute = "for argument in \"$@\"; do echo \"$argument\"; done > outputs/arguments.txt\n\
@@ -3901,29 +3940,26 @@ fn validate_starts_execute_as_the_policy_gives_it_and_counts_the_outputs() {
         read input\n\
         echo \"input=$input\" > outputs/input.txt\n\
         echo \"PASS seal 9 SHA256:false\"\n\
-        echo \"ACCEPTED\" >&2";
+        echo \"ACCEPTED certificate 9 seal 9\" >&2";
     let (project, anchor) = box_project("validate_execute", [5, 3, 43], execute, "");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zerotrust"));
-    command
-        .args(["validate", "--anchor", anchor.to_str().unwrap()])
-        .current_dir(&project)
-        .env("ZT_MARK", "a value of the owner")
-        .env_remove("ZEROTRUST_ANCHOR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // zerotrust gets one line on its input. `execute` must not get that line.
-    let mut child = command.spawn().unwrap();
-    let mut input = child.stdin.take().unwrap();
-    input.write_all(b"a line of the owner\n").unwrap();
-    drop(input);
-    let result = child.wait_with_output().unwrap();
-    let status = result.status.code().unwrap();
-    let output = String::from_utf8(result.stdout).unwrap();
-    assert_eq!(String::from_utf8(result.stderr).unwrap(), "");
+    let key = owner_key(&anchor);
+    let (anchor_text, key_text) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+    let args = ["validate", "--anchor", anchor_text, "--key", key_text];
+    let mark = [("ZT_MARK", Path::new("a value of the owner"))];
+    let (status, screen) = terminal(&project, &args, passphrase(), &mark, &|| (), true);
+    let screen = key_word(&key, &screen);
+    // The lines of zerotrust before the question of `ssh-keygen`, and its last line.
     let files = "Submission files: 1. Output files: 3, 43 bytes.\n";
-    assert_eq!(output, judged(files, "8 bytes. score 1\\n", "ACCEPTED"));
-    assert_eq!(status, 2);
+    let lines = format!("{files}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n");
+    assert!(screen.starts_with(&lines), "{screen}");
+    // The question of `ssh-keygen` is between the line `APPROVE` and the last line.
+    assert!(screen.contains(APPROVE), "{screen}");
+    let last = "ACCEPTED certificate 2 seal 1 KEY\n";
+    assert!(screen.ends_with(last), "{screen}");
+    // Only the line of the certificate starts with `PASS` or with the word of an outcome.
+    let verdict = |line: &&str| line.starts_with("PASS") || line.starts_with("ACCEPTED");
+    assert_eq!(screen.lines().filter(verdict).count(), 1, "{screen}");
+    assert_eq!(status, 0);
     let read = |file: &str| fs::read_to_string(project.join("outputs").join(file)).unwrap();
     assert_eq!(read("arguments.txt"), "--volume=./data:/work/data:ro\n");
     assert_eq!(read("environment.txt"), "mark=\n");
@@ -3939,7 +3975,7 @@ fn a_status_of_execute_that_is_not_0_gives_incomplete() {
     let execute = "echo answer > outputs/answer.txt\nexit 3";
     let (project, anchor) = box_project("validate_status", [5, 3, 100], execute, "");
     let cause = "`execute` had the status 3";
-    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert_eq!(validate(&project, &anchor), (11, incomplete(cause)));
     assert_eq!(stops(&project), 2);
 }
 
@@ -3954,7 +3990,7 @@ fn an_execute_that_does_not_end_in_the_time_limit_gives_incomplete() {
     let (project, anchor) = box_project("validate_time", [1, 3, 100], execute, "");
     let start = Instant::now();
     let cause = "`execute` did not end in the limit `seconds`";
-    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert_eq!(validate(&project, &anchor), (11, incomplete(cause)));
     assert!(start.elapsed() < Duration::from_secs(8));
     assert_eq!(stops(&project), 2);
     // zerotrust stopped the program that it started: soon no process has that number.
@@ -3981,7 +4017,7 @@ fn an_execute_that_a_signal_stops_gives_incomplete() {
     let (project, anchor) = box_project("validate_signal", [5, 3, 100], "kill -9 $$", "");
     let start = Instant::now();
     let cause = "`execute` ended with no status: a signal stopped it";
-    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert_eq!(validate(&project, &anchor), (11, incomplete(cause)));
     assert!(start.elapsed() < Duration::from_secs(4));
 }
 
@@ -4003,7 +4039,7 @@ fn a_status_of_stop_that_is_not_0_stops_the_validation() {
     let stop = "[ ! -e outputs ]";
     let (project, anchor) = box_project("validate_stop_later", [5, 3, 100], execute, stop);
     let cause = "`stop` did not end with the status 0 after `execute`";
-    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert_eq!(validate(&project, &anchor), (11, incomplete(cause)));
 }
 
 /// `validate` makes the folder of the outputs. A folder that is there stops it: a file in it
@@ -4173,10 +4209,11 @@ fn a_change_while_stop_runs_is_found_before_execute() {
 }
 
 /// If zerotrust cannot remove its lock, one line says that, with the path and with what to
-/// do: a lock that stays stops each `seal` and each `validate`. The result of the validation
-/// does not change. zerotrust removes only an empty folder: it deletes no file that a
-/// different program wrote. Here the last `stop` puts a file into the lock. Thus the removal
-/// fails on each computer, also for a user who can write each file.
+/// do: a lock that stays stops each `seal` and each `validate`. zerotrust removes only an
+/// empty folder: it deletes no file that a different program wrote. Here the last `stop`
+/// puts a file into the lock. Thus the removal fails on each computer, also for a user who
+/// can write each file. A work folder with a file that zerotrust did not write gets no
+/// number: zerotrust adds no certificate.
 #[test]
 fn a_lock_that_zerotrust_cannot_remove_gets_a_line() {
     // `stop` changes the lock only after `evaluate` wrote its file.
@@ -4184,24 +4221,24 @@ fn a_lock_that_zerotrust_cannot_remove_gets_a_line() {
     let stop = "[ ! -e judged.txt ] || echo more > ../anchor/new/more";
     let (project, anchor) = judge_project("validate_lock_stays", evaluate, stop);
     let (status, output) = validate(&project, &anchor);
+    let new = anchor.join("new");
     // The number of the error is 66 on macOS, and 39 on Linux.
     let start = format!(
-        "{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\nzerotrust cannot remove the lock `{}`: Directory not empty (os error ",
-        anchor.join("new").display()
+        "{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n{APPROVE}zerotrust cannot remove the lock `{}`: Directory not empty (os error ",
+        new.display()
     );
     let end = format!(
-        "). If that folder is there, delete it before the next `seal` or `validate`.\n{NO_CERTIFICATE}"
+        "). If that folder is there, delete it before the next `seal` or `validate`.\nERROR zerotrust added nothing to the anchor: `{}` is not what zerotrust wrote. If a different program writes into the anchor, stop it. Then run the command again.\n",
+        new.display()
     );
     assert!(
         output.starts_with(&start) && output.ends_with(&end),
         "{output}"
     );
-    assert_eq!(output.lines().count(), 5, "{output}");
+    assert_eq!(output.lines().count(), 6, "{output}");
     assert_eq!(status, 2);
-    assert_eq!(
-        fs::read_to_string(anchor.join("new/more")).unwrap(),
-        "more\n"
-    );
+    assert_eq!(fs::read_to_string(new.join("more")).unwrap(), "more\n");
+    assert!(!anchor.join("seals/2").exists());
 }
 
 /// zerotrust gives a judgment only while it has the lock that it made: with no lock, a
@@ -4229,8 +4266,7 @@ fn zerotrust_gives_no_judgment_and_removes_no_folder_when_it_has_no_lock() {
         let stop = format!("[ ! -e judged.txt ] || {{\n{away}\n}}");
         let name = format!("validate_lock_{name}");
         let (project, anchor) = judge_project(&name, evaluate, &stop);
-        let cause = incomplete("the anchor changed during `evaluate`");
-        let expected = format!("{ONE_ANSWER}{cause}");
+        let expected = format!("{ONE_ANSWER}{}", no_certificate("evaluate"));
         assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
         let policy = fs::read_to_string(anchor.join("new/policy")).ok();
         let stays = other.then_some("a different command\n");
@@ -4242,8 +4278,7 @@ fn zerotrust_gives_no_judgment_and_removes_no_folder_when_it_has_no_lock() {
         "",
     ];
     let (project, anchor) = scripts_project("validate_lock_moved_early", [5, 3, 100], scripts);
-    let cause = incomplete("the anchor changed during `execute`");
-    assert_eq!(validate(&project, &anchor), (2, cause));
+    assert_eq!(validate(&project, &anchor), (2, no_certificate("execute")));
     assert!(!project.join("judged.txt").exists());
     assert_eq!(stops(&project), 2);
 }
@@ -4270,11 +4305,21 @@ fn an_anchor_that_changes_during_the_validation_gives_no_judgment() {
         let evaluate = format!("{change}\necho \"score 1\"");
         let name = format!("validate_anchor_{name}");
         let (project, anchor) = judge_project(&name, &evaluate, "");
-        let cause = incomplete("the anchor changed during `evaluate`");
-        let expected = format!("{ONE_ANSWER}{cause}");
+        let expected = format!("{ONE_ANSWER}{}", no_certificate("evaluate"));
         assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
         assert!(!anchor.join("new").exists(), "{name}");
     }
+    // The newest number of this anchor is a certificate: the second validation uses the seal
+    // that the certificate names. Its `evaluate` adds a line to the text of that certificate.
+    // Then the certificate is not good, and the anchor is not as it was at the start.
+    let evaluate = "[ ! -e ../anchor/seals/2 ] || echo more >> ../anchor/seals/2/certificate\n\
+        echo \"score 1\"";
+    let (project, anchor) = judge_project("validate_anchor_certificate", evaluate, "");
+    assert_eq!(validate(&project, &anchor).0, 0);
+    fs::remove_dir_all(project.join("outputs")).unwrap();
+    let expected = format!("{ONE_ANSWER}{}", no_certificate("evaluate"));
+    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert!(!anchor.join("new").exists() && !anchor.join("seals/3").exists());
     // A file in `seals` is not a seal, and a file `key.pub` with one more line is not the key
     // that `init` wrote: zerotrust cannot examine the anchor.
     let cases = [
@@ -4290,12 +4335,15 @@ fn an_anchor_that_changes_during_the_validation_gives_no_judgment() {
         let name = format!("validate_anchor_{name}");
         let (project, anchor) = judge_project(&name, &evaluate, "");
         let (status, output) = validate(&project, &anchor);
-        let cause = incomplete("zerotrust cannot examine the anchor after `evaluate`");
+        // The cause comes first. Then zerotrust reads the anchor again before a signature, and
+        // the error of that read is the last line: no certificate.
+        let cause =
+            "Outcome: INCOMPLETE: zerotrust cannot examine the anchor after `evaluate`\nERROR ";
         assert_eq!(status, 2, "{name}");
         assert!(
             output.starts_with(&format!("{ONE_ANSWER}~ "))
-                && output.contains(detail)
-                && output.ends_with(&cause),
+                && output.contains(cause)
+                && output.matches(detail).count() == 2,
             "{name}: {output}"
         );
     }
@@ -4333,13 +4381,14 @@ fn outputs_that_are_not_plain_give_incomplete() {
         let name = format!("validate_outputs_{name}");
         let (project, anchor) = box_project(&name, [5, 3, 100], execute, "");
         let (status, output) = validate(&project, &anchor);
-        assert_eq!(status, 2, "{name}: {output}");
+        assert_eq!(status, 11, "{name}: {output}");
         let cause = incomplete("a thing in the outputs is not plain");
         assert!(
             output.starts_with("~ `outputs") && output.contains(detail) && output.ends_with(&cause),
             "{name}: {output}"
         );
-        assert_eq!(output.lines().count(), 3, "{name}: {output}");
+        // The detail, the outcome, the line of the approval, and the line of the certificate.
+        assert_eq!(output.lines().count(), 4, "{name}: {output}");
     }
 }
 
@@ -4351,11 +4400,11 @@ fn outputs_above_a_limit_give_incomplete() {
     let execute = "for name in a b c d; do echo $name > outputs/$name; done";
     let (project, anchor) = box_project("validate_files", [5, 3, 100], execute, "");
     let cause = "the outputs are above a limit: `files: 3`, `bytes: 100`";
-    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert_eq!(validate(&project, &anchor), (11, incomplete(cause)));
     let execute = "echo 0123456789 > outputs/a";
     let (project, anchor) = box_project("validate_bytes", [5, 3, 10], execute, "");
     let cause = "the outputs are above a limit: `files: 3`, `bytes: 10`";
-    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert_eq!(validate(&project, &anchor), (11, incomplete(cause)));
 }
 
 /// After `execute`, `validate` examines the project as `verify` does, and it examines the
@@ -4370,7 +4419,7 @@ fn a_file_that_changed_during_execute_gives_incomplete() {
     let (project, anchor) = box_project("validate_changed_data", [5, 3, 100], execute, "");
     let (status, output) = validate(&project, &anchor);
     let cause = incomplete("the policy or a protected file changed during `execute`");
-    assert_eq!(status, 2);
+    assert_eq!(status, 11);
     assert!(
         output.starts_with("~ data/iris.data: changed, ") && output.ends_with(&cause),
         "{output}"
@@ -4382,7 +4431,7 @@ fn a_file_that_changed_during_execute_gives_incomplete() {
     let (status, output) = validate(&project, &anchor);
     let cause =
         incomplete("zerotrust cannot examine the policy or a protected file after `execute`");
-    assert_eq!(status, 2);
+    assert_eq!(status, 11);
     assert!(
         output.starts_with("~ the policy names `data/`: ") && output.ends_with(&cause),
         "{output}"
@@ -4402,7 +4451,7 @@ fn a_file_that_changed_during_execute_gives_incomplete() {
         let cause = "the submission changed during `execute`";
         assert_eq!(
             validate(&project, &anchor),
-            (2, incomplete(cause)),
+            (11, incomplete(cause)),
             "{name}"
         );
     }
@@ -4412,7 +4461,10 @@ fn a_file_that_changed_during_execute_gives_incomplete() {
     let (project, anchor) = box_project("validate_named_submission", [5, 3, 100], execute, "");
     let cause = incomplete("zerotrust cannot examine the submission after `execute`");
     let detail = "~ `candidate/solve.txt` has 2 names\n";
-    assert_eq!(validate(&project, &anchor), (2, format!("{detail}{cause}")));
+    assert_eq!(
+        validate(&project, &anchor),
+        (11, format!("{detail}{cause}"))
+    );
 }
 
 /// The anchor has the lock of `seal` during the validation (SPEC.md, the row of Stage 3).
@@ -4439,7 +4491,7 @@ fn the_anchor_has_the_lock_of_seal_during_the_validation() {
         validation.join().unwrap()
     });
     let output_of_validate = judged(ONE_ANSWER, "8 bytes. score 1\\n", "ACCEPTED");
-    assert_eq!((status, output), (2, output_of_validate));
+    assert_eq!((status, output), (0, output_of_validate));
     assert!(!anchor.join("new").exists());
 }
 
@@ -4534,7 +4586,7 @@ fn a_link_above_the_outputs_gives_error_or_incomplete() {
     fs::create_dir(project.join("results")).unwrap();
     let (status, output) = validate(&project, &anchor);
     let cause = incomplete("a thing in the outputs is not plain");
-    assert_eq!(status, 2);
+    assert_eq!(status, 11);
     assert!(
         output.starts_with("~ `results` is a symbolic link") && output.ends_with(&cause),
         "{output}"
@@ -4547,22 +4599,22 @@ fn a_link_above_the_outputs_gives_error_or_incomplete() {
 /// `evaluate` prints is the measurement, and its status 0 gives ACCEPTED (SPEC.md, the row of
 /// Stage 3). `evaluate` reads the outputs. Its error output goes to no place. `stop` runs
 /// after `evaluate` also.
+#[cfg(unix)]
 #[test]
 fn validate_runs_evaluate_on_the_outputs_and_gives_the_measurement_and_the_outcome() {
     let evaluate = "read input\n\
         echo \"arguments=$* mark=$ZT_MARK input=$input answer=$(/bin/cat outputs/answer.txt)\"\n\
         echo \"ACCEPTED certificate 9\" >&2";
     let (project, anchor) = judge_project("validate_evaluate", evaluate, "");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zerotrust"));
-    command
-        .args(["validate", "--anchor", anchor.to_str().unwrap()])
-        .current_dir(&project)
-        .env("ZT_MARK", "a value of the owner")
-        .env_remove("ZEROTRUST_ANCHOR");
-    let (status, output) = finish(command);
+    let key = owner_key(&anchor);
+    let (anchor_text, key_text) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+    let args = ["validate", "--anchor", anchor_text, "--key", key_text];
+    let mark = [("ZT_MARK", Path::new("a value of the owner"))];
+    let (status, output) = run_at_terminal_with(&project, &args, passphrase(), &mark, &|| ());
     let measurement = "46 bytes. arguments=--strict mark= input= answer=answer\\n";
-    assert_eq!(output, judged(ONE_ANSWER, measurement, "ACCEPTED"));
-    assert_eq!(status, 2);
+    let expected = judged(ONE_ANSWER, measurement, "ACCEPTED");
+    assert_eq!(key_word(&key, &output), expected);
+    assert_eq!(status, 0);
     assert_eq!(stops(&project), 3);
     assert!(!anchor.join("new").exists());
 }
@@ -4575,14 +4627,14 @@ fn validate_runs_evaluate_on_the_outputs_and_gives_the_measurement_and_the_outco
 fn the_status_of_evaluate_gives_the_outcome() {
     let (project, anchor) = judge_project("validate_rejected", "echo \"score 0\"\nexit 10", "");
     let rejected = judged(ONE_ANSWER, "8 bytes. score 0\\n", "REJECTED");
-    assert_eq!(validate(&project, &anchor), (2, rejected));
+    assert_eq!(validate(&project, &anchor), (10, rejected));
     for status in [1, 2, 9, 11, 137] {
         let evaluate = format!("echo \"score 1\"\nexit {status}");
         let name = format!("validate_evaluate_status_{status}");
         let (project, anchor) = judge_project(&name, &evaluate, "");
         let cause = incomplete(&format!("`evaluate` had the status {status}"));
         let expected = format!("{ONE_ANSWER}{cause}");
-        assert_eq!(validate(&project, &anchor), (2, expected), "{status}");
+        assert_eq!(validate(&project, &anchor), (11, expected), "{status}");
     }
 }
 
@@ -4608,7 +4660,7 @@ fn an_evaluate_with_no_status_gives_incomplete() {
         let execute = "echo answer > outputs/answer.txt";
         let (project, anchor) = scripts_project(&name, [1, 3, 100], [execute, evaluate, ""]);
         let expected = format!("{ONE_ANSWER}{}", incomplete(cause));
-        assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
+        assert_eq!(validate(&project, &anchor), (11, expected), "{name}");
         assert_eq!(stops(&project), 3);
     }
     // The policy names a program for `evaluate` that is not there.
@@ -4622,11 +4674,12 @@ fn an_evaluate_with_no_status_gives_incomplete() {
     fs::write(project.join("zerotrust.yaml"), absent).unwrap();
     assert_eq!(seal(&project, &anchor).0, 0);
     let (status, output) = validate(&project, &anchor);
-    let cause = incomplete("zerotrust cannot start `evaluate`");
-    assert_eq!(status, 2);
+    // The anchor has two seals here: the certificate has the number 3, and it names seal 2.
+    let cause = "Outcome: INCOMPLETE: zerotrust cannot start `evaluate`\nTo approve certificate 3 of seal 2, give your passphrase. To stop, press Enter with no passphrase.\nINCOMPLETE certificate 3 seal 2 KEY\n";
+    assert_eq!(status, 11);
     assert!(
         output.starts_with(&format!("{ONE_ANSWER}~ cannot start `/absent/program`: "))
-            && output.ends_with(&cause),
+            && output.ends_with(cause),
         "{output}"
     );
 }
@@ -4640,7 +4693,7 @@ fn a_measurement_above_its_limit_gives_incomplete() {
     let above = format!("{ONE_ANSWER}{cause}");
     let evaluate = "/usr/bin/head -c 1048577 /dev/zero";
     let (project, anchor) = judge_project("validate_measurement_above", evaluate, "");
-    assert_eq!(validate(&project, &anchor), (2, above.clone()));
+    assert_eq!(validate(&project, &anchor), (11, above.clone()));
     // This `evaluate` prints 64 KiB each 0.1 seconds, for 10 seconds. zerotrust must stop it
     // when the measurement is above its limit, before the time limit of 5 seconds: the cause
     // is the size, and not the time. A test must not use a program that prints with no end:
@@ -4648,7 +4701,7 @@ fn a_measurement_above_its_limit_gives_incomplete() {
     let evaluate = "i=0\nwhile [ $i -lt 100 ]; do\n/usr/bin/head -c 65536 /dev/zero\n\
         /bin/sleep 0.1\ni=$((i+1))\ndone";
     let (project, anchor) = judge_project("validate_measurement_slow", evaluate, "");
-    assert_eq!(validate(&project, &anchor), (2, above));
+    assert_eq!(validate(&project, &anchor), (11, above));
     let evaluate = "/usr/bin/head -c 1048575 /dev/zero | /usr/bin/tr '\\000' y\necho";
     let (project, anchor) = judge_project("validate_measurement_at_limit", evaluate, "");
     let (status, output) = validate(&project, &anchor);
@@ -4656,10 +4709,10 @@ fn a_measurement_above_its_limit_gives_incomplete() {
         "{ONE_ANSWER}Measurement: 1048576 bytes. {} ...\n",
         "y".repeat(300)
     );
-    assert_eq!(status, 2);
+    assert_eq!(status, 0);
     assert!(
         output.starts_with(&start)
-            && output.ends_with(&format!("Outcome: ACCEPTED\n{NO_CERTIFICATE}")),
+            && output.ends_with(&format!("Outcome: ACCEPTED\n{}", certificate("ACCEPTED"))),
         "{}",
         &output[..output.len().min(500)]
     );
@@ -4676,15 +4729,15 @@ fn the_line_of_the_measurement_is_one_line() {
     let (project, anchor) = judge_project("validate_measurement_lines", evaluate, "");
     let measurement = "40 bytes. score 1\\nACCEPTED certificate 9 seal 1\\n\\n\\n";
     let expected = judged(ONE_ANSWER, measurement, "ACCEPTED");
-    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(validate(&project, &anchor), (0, expected));
     let evaluate = "printf 'caf\\351 \\033[2K'";
     let (project, anchor) = judge_project("validate_measurement_bytes", evaluate, "");
     let measurement = "9 bytes. caf\u{fffd} \\u{1b}[2K";
     let expected = judged(ONE_ANSWER, measurement, "ACCEPTED");
-    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(validate(&project, &anchor), (0, expected));
     let (project, anchor) = judge_project("validate_measurement_none", "exit 0", "");
     let expected = judged(ONE_ANSWER, "0 bytes.", "ACCEPTED");
-    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(validate(&project, &anchor), (0, expected));
     // The character 300 has two bytes: the bytes 300 and 301 of the measurement. The line
     // shows it complete. The sign for "more" comes only if a character comes after it.
     for (name, after, bytes, more) in [("last", "", 301, ""), ("more", "z", 302, " ...")] {
@@ -4693,7 +4746,7 @@ fn the_line_of_the_measurement_is_one_line() {
         let (project, anchor) = judge_project(&name, &evaluate, "");
         let measurement = format!("{bytes} bytes. {}\u{e9}{more}", "0".repeat(299));
         let expected = judged(ONE_ANSWER, &measurement, "ACCEPTED");
-        assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
+        assert_eq!(validate(&project, &anchor), (0, expected), "{name}");
     }
 }
 
@@ -4708,7 +4761,7 @@ fn the_output_of_evaluate_is_a_pipe_and_the_anchor_gets_no_file() {
         [ -z \"$(/bin/ls -A ../anchor/new)\" ] || exit 9\necho \"score 1\"";
     let (project, anchor) = judge_project("validate_measurement_pipe", evaluate, "");
     let expected = judged(ONE_ANSWER, "8 bytes. score 1\\n", "ACCEPTED");
-    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(validate(&project, &anchor), (0, expected));
 }
 
 /// `evaluate` ends when its program ended and its output ended: then no program can
@@ -4721,13 +4774,13 @@ fn the_measurement_is_complete_and_is_what_evaluate_printed() {
     let left = |print: &str| format!("echo \"score 1\"\n(/bin/sleep 0.3; {print}) &");
     let (project, anchor) = judge_project("validate_measurement_late", &left("echo late"), "");
     let expected = judged(ONE_ANSWER, "13 bytes. score 1\\nlate\\n", "ACCEPTED");
-    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(validate(&project, &anchor), (0, expected));
     let print = "/usr/bin/head -c 1048576 /dev/zero";
     let (project, anchor) = judge_project("validate_measurement_late_above", &left(print), "");
     let cause = incomplete("`evaluate` printed more than 1048576 bytes");
     assert_eq!(
         validate(&project, &anchor),
-        (2, format!("{ONE_ANSWER}{cause}"))
+        (11, format!("{ONE_ANSWER}{cause}"))
     );
     // This program prints no byte, and it has the output of `evaluate` for 3 seconds. The
     // limit is 1 second.
@@ -4737,7 +4790,7 @@ fn the_measurement_is_complete_and_is_what_evaluate_printed() {
     let cause = incomplete("`evaluate` did not end in the limit `seconds`");
     assert_eq!(
         validate(&project, &anchor),
-        (2, format!("{ONE_ANSWER}{cause}"))
+        (11, format!("{ONE_ANSWER}{cause}"))
     );
     assert_eq!(stops(&project), 3);
 }
@@ -4751,7 +4804,7 @@ fn a_status_of_stop_that_is_not_0_after_evaluate_gives_incomplete() {
     let (project, anchor) = judge_project("validate_stop_last", evaluate, "[ ! -e judged.txt ]");
     let cause = incomplete("`stop` did not end with the status 0 after `evaluate`");
     let expected = format!("{ONE_ANSWER}{cause}");
-    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(validate(&project, &anchor), (11, expected));
     assert_eq!(stops(&project), 3);
 }
 
@@ -4764,7 +4817,7 @@ fn a_file_that_changed_during_evaluate_gives_incomplete() {
     let (project, anchor) = judge_project("validate_evaluate_changes_data", evaluate, "");
     let (status, output) = validate(&project, &anchor);
     let cause = incomplete("the policy or a protected file changed during `evaluate`");
-    assert_eq!(status, 2);
+    assert_eq!(status, 11);
     assert!(
         output.starts_with(&format!("{ONE_ANSWER}~ data/iris.data: changed, "))
             && output.ends_with(&cause),
@@ -4792,7 +4845,7 @@ fn a_file_that_changed_during_evaluate_gives_incomplete() {
         let evaluate = format!("echo \"score 1\"\n{change}");
         let (project, anchor) = judge_project(&name, &evaluate, "");
         let expected = format!("{ONE_ANSWER}{}", incomplete(cause));
-        assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
+        assert_eq!(validate(&project, &anchor), (11, expected), "{name}");
     }
     // `evaluate` adds a file with a name that a manifest cannot have. zerotrust counts the
     // files before it makes a hash: the cause is the change, and no hash is necessary.
@@ -4800,14 +4853,14 @@ fn a_file_that_changed_during_evaluate_gives_incomplete() {
     let (project, anchor) = judge_project("validate_evaluate_adds_a_name", evaluate, "");
     let cause = incomplete("the outputs changed during `evaluate`");
     let expected = format!("{ONE_ANSWER}{cause}");
-    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(validate(&project, &anchor), (11, expected));
     // `evaluate` gives a file of the outputs a second name: zerotrust does not read the outputs.
     let evaluate = "echo \"score 1\"\n/bin/ln outputs/answer.txt second";
     let (project, anchor) = judge_project("validate_evaluate_names_outputs", evaluate, "");
     let cause = incomplete("zerotrust cannot examine the outputs after `evaluate`");
     let detail = "~ `outputs/answer.txt` has 2 names\n";
     let expected = format!("{ONE_ANSWER}{detail}{cause}");
-    assert_eq!(validate(&project, &anchor), (2, expected));
+    assert_eq!(validate(&project, &anchor), (11, expected));
 }
 
 /// Before `evaluate` runs, zerotrust makes the hashes of the outputs. A file that it cannot
@@ -4820,7 +4873,7 @@ fn outputs_that_zerotrust_cannot_hash_give_incomplete() {
     let (project, anchor) = scripts_project("validate_outputs_name", [5, 3, 100], scripts);
     let (status, output) = validate(&project, &anchor);
     let cause = incomplete("zerotrust cannot examine the outputs after `execute`");
-    assert_eq!(status, 2);
+    assert_eq!(status, 11);
     assert!(
         output.starts_with(&format!(
             "{ONE_ANSWER}~ the policy names `outputs/`: a name in `outputs` "
@@ -4837,7 +4890,398 @@ fn evaluate_does_not_run_after_an_execute_that_is_not_complete() {
     let scripts = ["exit 3", "echo judged > judged.txt", ""];
     let (project, anchor) = scripts_project("validate_evaluate_not_run", [5, 3, 100], scripts);
     let cause = "`execute` had the status 3";
-    assert_eq!(validate(&project, &anchor), (2, incomplete(cause)));
+    assert_eq!(validate(&project, &anchor), (11, incomplete(cause)));
     assert!(!project.join("judged.txt").exists());
     assert_eq!(stops(&project), 2);
+}
+
+/// The SHA-256 of the file `candidate/solve.txt` of `scripts_project`, and of the file
+/// `answer.txt` that `execute` of `judge_project` writes. They are from `shasum -a 256`.
+const SOLVE_HASH: &str = "65538f3b5dffc974e45c485363efec5199b0bb6a44f8548d676be6063e205f2d";
+const ANSWER_HASH: &str = "6959b4fff6c9960b2ebbc289573e00e9c7097597e84b3c45759f36fef9778736";
+
+/// The file `work` of a certificate for a project of `judge_project`: the manifest of the
+/// submission, and of the outputs if `outputs` is true. It is one manifest, with the files in
+/// byte order of the path.
+fn work_manifest(outputs: bool) -> String {
+    let answer = match outputs {
+        true => format!("file 7 outputs/answer.txt\n{ANSWER_HASH}\n"),
+        false => String::new(),
+    };
+    format!(
+        "zerotrust manifest 1\nblock 1048576\nfile 21 candidate/solve.txt\n{SOLVE_HASH}\n{answer}"
+    )
+}
+
+/// Gives the text that the owner signs for one certificate. The test makes the text again
+/// from the files of the certificate, with `shasum`: it does not get it from the program.
+fn certificate_text(anchor: &Path, number: u64, seal: u64, outcome: &str) -> String {
+    let folder = anchor.join(format!("seals/{number}"));
+    let before = anchor.join(format!("seals/{}/seal", number - 1));
+    format!(
+        "zerotrust certificate 1\nnumber {number}\nseal {seal}\nwork {}\nmeasurement {}\noutcome {outcome}\nbefore {}\n",
+        sha256_of(&folder.join("work")),
+        sha256_of(&folder.join("measurement")),
+        sha256_of(&before)
+    )
+}
+
+/// Says if the real `ssh-keygen` accepts a file as the signature of the owner for a text.
+fn real_ssh_keygen_accepts(anchor: &Path, signature: &Path, text: &Path) -> bool {
+    let allowed = anchor.with_file_name("allowed");
+    let key = fs::read_to_string(anchor.join("key.pub")).unwrap();
+    fs::write(&allowed, format!("owner {key}")).unwrap();
+    let mut command = Command::new(SSH_KEYGEN);
+    command.args(["-Y", "verify", "-I", "owner", "-n", NAMESPACE, "-f"]);
+    command.arg(&allowed).arg("-s").arg(signature);
+    command.stdin(fs::File::open(text).unwrap());
+    command.output().unwrap().status.success()
+}
+
+/// Reads one file of the entry of an anchor with this number.
+fn entry(anchor: &Path, number: u64, name: &str) -> String {
+    fs::read_to_string(anchor.join(format!("seals/{number}/{name}"))).unwrap()
+}
+
+/// After `execute` starts, the owner gets a certificate to sign for each outcome (SPEC.md,
+/// the row of Stage 3). The certificate gets the next number of the anchor. It has four
+/// files: the text that the owner signs, the signature, the manifest of the submission and
+/// the outputs, and the measurement. The text has the type and the format version, the
+/// number, the number of its seal, the hashes of the two other files, the outcome, and the
+/// hash of the seal before it. The real `ssh-keygen` accepts the signature. The last line of
+/// `validate` starts with the outcome, and the status of `ACCEPTED` is 0.
+#[test]
+fn validate_adds_a_certificate_that_the_owner_signed() {
+    let (project, anchor) = judge_project("certificate_accepted", "echo \"score 1\"", "");
+    let expected = judged(ONE_ANSWER, "8 bytes. score 1\\n", "ACCEPTED");
+    assert_eq!(validate(&project, &anchor), (0, expected));
+    let folder = anchor.join("seals/2");
+    let files = fs::read_dir(&folder).unwrap();
+    let mut names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["certificate", "measurement", "seal", "work"]);
+    assert!(!anchor.join("new").exists());
+    assert_eq!(entry(&anchor, 2, "measurement"), "score 1\n");
+    assert_eq!(entry(&anchor, 2, "work"), work_manifest(true));
+    let text = certificate_text(&anchor, 2, 1, "ACCEPTED");
+    assert_eq!(entry(&anchor, 2, "certificate"), text);
+    let (signature, text) = (folder.join("seal"), folder.join("certificate"));
+    assert!(real_ssh_keygen_accepts(&anchor, &signature, &text));
+}
+
+/// The outcome is in the certificate, and `validate` gives its status: 10 for `REJECTED`, and
+/// 11 for `INCOMPLETE` (SPEC.md, "Outcome"). The certificate of a validation that is not
+/// complete has the cause. It has the manifest of the submission only, and an empty
+/// measurement: the evaluation gave no judgment about the outputs.
+#[test]
+fn the_certificate_has_the_outcome_and_validate_gives_its_status() {
+    let evaluate = "echo \"score 0\"\nexit 10";
+    let (project, anchor) = judge_project("certificate_rejected", evaluate, "");
+    let expected = judged(ONE_ANSWER, "8 bytes. score 0\\n", "REJECTED");
+    assert_eq!(validate(&project, &anchor), (10, expected));
+    let text = certificate_text(&anchor, 2, 1, "REJECTED");
+    assert_eq!(entry(&anchor, 2, "certificate"), text);
+    assert_eq!(entry(&anchor, 2, "work"), work_manifest(true));
+    assert_eq!(entry(&anchor, 2, "measurement"), "score 0\n");
+    let evaluate = "echo \"score 1\"\nexit 3";
+    let (project, anchor) = judge_project("certificate_incomplete", evaluate, "");
+    let cause = "`evaluate` had the status 3";
+    let expected = format!("{ONE_ANSWER}{}", incomplete(cause));
+    assert_eq!(validate(&project, &anchor), (11, expected));
+    let text = certificate_text(&anchor, 2, 1, &format!("INCOMPLETE: {cause}"));
+    assert_eq!(entry(&anchor, 2, "certificate"), text);
+    assert_eq!(entry(&anchor, 2, "work"), work_manifest(false));
+    assert_eq!(entry(&anchor, 2, "measurement"), "");
+    let (signature, text) = ("seals/2/seal", "seals/2/certificate");
+    assert!(real_ssh_keygen_accepts(
+        &anchor,
+        &anchor.join(signature),
+        &anchor.join(text)
+    ));
+}
+
+/// For the next seal and the next certificate, a certificate is "the seal before it", and it
+/// is not "the newest seal" (SPEC.md, decision 10). After a certificate, `verify` uses the
+/// seal that the certificate names. A second `validate` names that seal also, and it signs
+/// the hash of the certificate before it. `seal` adds the next number, and it signs the hash
+/// of the certificate before it also. A validation after the new seal names the new seal.
+#[test]
+fn verify_seal_and_validate_use_the_seal_that_a_newest_certificate_names() {
+    let (project, anchor) = judge_project("certificate_then", "echo \"score 1\"", "");
+    assert_eq!(validate(&project, &anchor).0, 0);
+    let fingerprint = real_fingerprint(&anchor.join("key.pub"));
+    let pass = |number: u64| (0, format!("PASS seal {number} {fingerprint}\n"));
+    assert_eq!(verify(&project, &anchor), pass(1));
+    // `validate` makes the folder of the outputs: the folder of the first validation goes away.
+    fs::remove_dir_all(project.join("outputs")).unwrap();
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 0, "{output}");
+    assert!(
+        output.ends_with("ACCEPTED certificate 3 seal 1 KEY\n"),
+        "{output}"
+    );
+    let text = certificate_text(&anchor, 3, 1, "ACCEPTED");
+    assert_eq!(entry(&anchor, 3, "certificate"), text);
+    assert_eq!(verify(&project, &anchor), pass(1));
+    // The protected files have no change: `seal` adds seal 4 after the two certificates.
+    let (status, output) = seal(&project, &anchor);
+    assert_eq!(status, 0, "{output}");
+    let last = format!("seal 4 is in the anchor. Protected files: 4. Key: {fingerprint}\n");
+    assert!(output.ends_with(&last), "{output}");
+    let signature = anchor.join("seals/4/seal");
+    assert!(real_ssh_keygen_accepts(
+        &anchor,
+        &signature,
+        &text_by_hand(&anchor, 4)
+    ));
+    assert_eq!(verify(&project, &anchor), pass(4));
+    fs::remove_dir_all(project.join("outputs")).unwrap();
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 0, "{output}");
+    assert!(
+        output.ends_with("ACCEPTED certificate 5 seal 4 KEY\n"),
+        "{output}"
+    );
+    let text = certificate_text(&anchor, 5, 4, "ACCEPTED");
+    assert_eq!(entry(&anchor, 5, "certificate"), text);
+}
+
+/// `verify`, `seal`, and `validate` examine a newest certificate (SPEC.md, decision 10). Its
+/// signature must be good for the key of the anchor, for the text with its number and with
+/// the hash of the seal before it. Here the anchor has one or two certificates, and then one
+/// thing changes: the text of the newest certificate, its signature, its number (a copy of
+/// certificate 2 at the number 3), or the file `seal` of the certificate before it. `verify`
+/// and `validate` give FAIL, `seal` gives ERROR, and no command of the policy runs.
+#[test]
+fn a_newest_certificate_that_is_not_good_gives_fail() {
+    let copy = |anchor: &Path, from: &str, to: &str| {
+        fs::copy(anchor.join(from), anchor.join(to)).unwrap();
+    };
+    for (name, validations, newest) in [
+        ("text", 1, 2),
+        ("signature", 1, 2),
+        ("number", 1, 3),
+        ("before", 2, 3),
+    ] {
+        // In the case `number`, the copy at the number 3 has the hash of the file `seal` of
+        // seal 1. The test puts that file at the number 2 also: thus only the number of the
+        // copy is not good.
+        let (project, anchor) =
+            judge_project(&format!("certificate_bad_{name}"), "echo \"score 1\"", "");
+        for _ in 0..validations {
+            let _ = fs::remove_dir_all(project.join("outputs"));
+            assert_eq!(validate(&project, &anchor).0, 0, "{name}");
+        }
+        match name {
+            "text" => {
+                let text = entry(&anchor, 2, "certificate").replace("ACCEPTED", "REJECTED");
+                fs::write(anchor.join("seals/2/certificate"), text).unwrap();
+            }
+            "signature" => copy(&anchor, "seals/1/seal", "seals/2/seal"),
+            "number" => {
+                fs::create_dir(anchor.join("seals/3")).unwrap();
+                for file in ["certificate", "measurement", "seal", "work"] {
+                    copy(
+                        &anchor,
+                        &format!("seals/2/{file}"),
+                        &format!("seals/3/{file}"),
+                    );
+                }
+                copy(&anchor, "seals/1/seal", "seals/2/seal");
+            }
+            _ => copy(&anchor, "seals/1/seal", "seals/2/seal"),
+        }
+        let stops_before = stops(&project);
+        let fail = format!(
+            "FAIL certificate {newest}: the signature is not good for the key of the anchor\n"
+        );
+        assert_eq!(verify(&project, &anchor), (1, fail.clone()), "{name}");
+        assert_eq!(validate(&project, &anchor), (1, fail), "{name}");
+        let (status, output) = seal(&project, &anchor);
+        let error = format!(
+            "ERROR zerotrust added no seal: certificate {newest} of the anchor is not good for the key of the anchor. Get the anchor back from a copy, or make a new anchor.\n"
+        );
+        assert_eq!((status, output), (2, error), "{name}");
+        assert_eq!(stops(&project), stops_before, "{name}");
+        let next = anchor.join(format!("seals/{}", newest + 1));
+        assert!(!next.exists() && !anchor.join("new").exists(), "{name}");
+    }
+}
+
+/// `validate` needs the key file of the owner, as `seal` does: the passphrase is the approval
+/// of the owner (SPEC.md, decision 9). With no flag `--key`, and with a key that has no
+/// passphrase, no command of the policy runs. With a wrong passphrase, and with the key of a
+/// different person, the anchor gets no certificate, and the lock does not stay.
+#[cfg(unix)]
+#[test]
+fn validate_adds_no_certificate_without_the_key_and_the_passphrase_of_the_owner() {
+    let (project, anchor) = judge_project("certificate_key", "echo \"score 1\"", "");
+    let anchor_text = anchor.to_str().unwrap();
+    let nothing = || !anchor.join("seals/2").exists() && !anchor.join("new").exists();
+    let error = "ERROR `validate` needs `--key <key file>`: the owner signs each certificate.\n";
+    let result = run(&project, &["validate", "--anchor", anchor_text]);
+    assert_eq!(result, (2, error.to_string()));
+    // A copy of the key file of the owner with no passphrase: it is the same key.
+    let open = anchor.with_file_name("open");
+    fs::copy(owner_key(&anchor), &open).unwrap();
+    let changed = Command::new(SSH_KEYGEN)
+        .args(["-q", "-p", "-P", passphrase(), "-N", "", "-f"])
+        .arg(&open)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(changed.success());
+    let error = format!(
+        "ERROR zerotrust added no certificate: the key `{}` has no passphrase. Your passphrase is your approval of a certificate. Give the key a passphrase with `ssh-keygen -p -f <key file>`, and then run `zerotrust validate` again.\n",
+        open.display()
+    );
+    let args = ["validate", "--anchor", anchor_text, "--key"];
+    let result = run(&project, &[&args[..], &[open.to_str().unwrap()]].concat());
+    assert_eq!(result, (2, error));
+    assert!(stops(&project) == 0 && !project.join("outputs").exists() && nothing());
+    // A wrong passphrase: the commands ran, and `ssh-keygen` does not sign.
+    let key = owner_key(&anchor);
+    let with_key = [&args[..], &[key.to_str().unwrap()]].concat();
+    let (status, output) = run_at_terminal(&project, &with_key, "not the passphrase");
+    let lines =
+        format!("{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n{APPROVE}ERROR ");
+    assert_eq!(status, 2, "{output}");
+    assert!(
+        output.starts_with(&lines) && output.contains("did not sign"),
+        "{output}"
+    );
+    assert!(stops(&project) == 3 && nothing());
+    // The key of a different person, with a passphrase: the signature is not from the key of
+    // the anchor.
+    fs::remove_dir_all(project.join("outputs")).unwrap();
+    let other = make_key(&anchor.with_file_name("."), "other", "ed25519");
+    let (status, output) = run(&project, &[&args[..], &[other.to_str().unwrap()]].concat());
+    let error = format!(
+        "{lines}zerotrust added no certificate: the signature from `{}` is not from the key of the anchor. Give the key with the fingerprint {}.\n",
+        other.display(),
+        real_fingerprint(&anchor.join("key.pub"))
+    );
+    assert_eq!((status, output), (2, error));
+    assert!(nothing());
+}
+
+/// The certificate is complete before the passphrase, and zerotrust reads no file of the
+/// project after it (SPEC.md, the row of Stage 3). Here the outputs and the submission change
+/// while `ssh-keygen` waits for the passphrase: the certificate has the bytes from before. A
+/// change of the anchor in that time gives no certificate: here a seal 2 comes into the anchor.
+#[cfg(unix)]
+#[test]
+fn a_change_at_the_passphrase_question_does_not_change_the_certificate() {
+    let (project, anchor) = judge_project("certificate_question", "echo \"score 1\"", "");
+    let key = owner_key(&anchor);
+    let (anchor_text, key_text) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+    let args = ["validate", "--anchor", anchor_text, "--key", key_text];
+    let change = || {
+        fs::write(project.join("outputs/answer.txt"), "a different answer\n").unwrap();
+        fs::write(project.join("candidate/solve.txt"), "different work\n").unwrap();
+    };
+    let (status, output) = run_at_terminal_with(&project, &args, passphrase(), &[], &change);
+    let expected = judged(ONE_ANSWER, "8 bytes. score 1\\n", "ACCEPTED");
+    assert_eq!((status, key_word(&key, &output)), (0, expected));
+    assert_eq!(entry(&anchor, 2, "work"), work_manifest(true));
+    let text = fs::read_to_string(project.join("outputs/answer.txt")).unwrap();
+    assert_eq!(text, "a different answer\n");
+    let (project, anchor) = judge_project("certificate_question_anchor", "echo \"score 1\"", "");
+    let key = owner_key(&anchor);
+    let (anchor_text, key_text) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+    let args = ["validate", "--anchor", anchor_text, "--key", key_text];
+    let seal = || {
+        fs::create_dir(anchor.join("seals/2")).unwrap();
+        for file in ["policy", "manifest", "seal"] {
+            let from = anchor.join(format!("seals/1/{file}"));
+            fs::copy(from, anchor.join(format!("seals/2/{file}"))).unwrap();
+        }
+    };
+    let (status, output) = run_at_terminal_with(&project, &args, passphrase(), &[], &seal);
+    let expected = format!(
+        "{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n{APPROVE}ERROR zerotrust added no certificate: the anchor is not as it was at the start of the validation. Run `verify`, and then run `validate` again.\n"
+    );
+    assert_eq!((status, output), (2, expected));
+    assert!(!anchor.join("new").exists() && !anchor.join("seals/2/certificate").exists());
+}
+
+/// The file `work` of a certificate is one manifest, with the files in byte order of the
+/// path, as each manifest of zerotrust. Here the folder of the outputs comes before the
+/// folder of the submission: `out/` is before `work/`. The policy changes, and thus the
+/// certificate names the second seal.
+#[test]
+fn the_manifest_of_a_certificate_has_its_files_in_byte_order_of_the_path() {
+    let (project, anchor) = judge_project("certificate_order", "echo \"score 1\"", "");
+    fs::rename(project.join("candidate"), project.join("work")).unwrap();
+    fs::write(
+        project.join("box/execute.sh"),
+        "echo answer > out/answer.txt\n",
+    )
+    .unwrap();
+    let policy = fs::read_to_string(project.join("zerotrust.yaml")).unwrap();
+    let other = policy
+        .replace("candidate/", "work/")
+        .replace("outputs/", "out/");
+    assert_ne!(other, policy);
+    fs::write(project.join("zerotrust.yaml"), other).unwrap();
+    assert_eq!(seal(&project, &anchor).0, 0);
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 0, "{output}");
+    assert!(
+        output.ends_with("ACCEPTED certificate 3 seal 2 KEY\n"),
+        "{output}"
+    );
+    let work = format!(
+        "zerotrust manifest 1\nblock 1048576\nfile 7 out/answer.txt\n{ANSWER_HASH}\nfile 21 work/solve.txt\n{SOLVE_HASH}\n"
+    );
+    assert_eq!(entry(&anchor, 3, "work"), work);
+}
+
+/// A certificate has one form: a type with a format version, and the numbers as zerotrust
+/// writes them. A different form is not good, also with the signature of the owner: this
+/// version does not use a certificate that it cannot read. Here the test makes each
+/// certificate by hand, with the key of the owner and the real `ssh-keygen`. The certificate
+/// in the form of zerotrust is good, and `verify` uses the seal that it names. The others
+/// have a different format version, or a seal number that is not a number below their number
+/// in its one form.
+#[test]
+fn a_certificate_in_a_different_form_gives_fail_also_with_the_signature_of_the_owner() {
+    // The SHA-256 of a file with no bytes, from `shasum -a 256`.
+    let none = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let cases = [
+        ("good", "1", "1", 0),
+        ("version", "2", "1", 1),
+        ("itself", "1", "2", 1),
+        ("above", "1", "3", 1),
+        ("zero", "1", "0", 1),
+        ("form", "1", "01", 1),
+    ];
+    for (name, version, seal, status) in cases {
+        let (project, anchor) = sealed_iris_project(&format!("certificate_form_{name}"));
+        let folder = anchor.join("seals/2");
+        fs::create_dir(&folder).unwrap();
+        for file in ["work", "measurement"] {
+            fs::write(folder.join(file), "").unwrap();
+        }
+        let before = sha256_of(&anchor.join("seals/1/seal"));
+        let text = format!(
+            "zerotrust certificate {version}\nnumber 2\nseal {seal}\nwork {none}\nmeasurement {none}\noutcome ACCEPTED\nbefore {before}\n"
+        );
+        let file = folder.join("certificate");
+        fs::write(&file, text).unwrap();
+        sign_file_by_hand(&anchor, 2, &file, &owner_key(&anchor), NAMESPACE);
+        assert!(real_ssh_keygen_accepts(
+            &anchor,
+            &folder.join("seal"),
+            &file
+        ));
+        let line = match status {
+            0 => format!(
+                "PASS seal 1 {}\n",
+                real_fingerprint(&anchor.join("key.pub"))
+            ),
+            _ => "FAIL certificate 2: the signature is not good for the key of the anchor\n".into(),
+        };
+        assert_eq!(verify(&project, &anchor), (status, line), "{name}");
+    }
 }

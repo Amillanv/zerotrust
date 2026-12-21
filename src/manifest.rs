@@ -61,6 +61,14 @@ pub fn build(paths: &[String], must_exist: bool) -> Result<String, String> {
     Ok(text)
 }
 
+/// Gives one manifest for the files of two manifests. The files of `first` come first: the
+/// caller gives the two in the byte order of their paths. The two lines at the start are the
+/// same in each manifest, and the second manifest loses them.
+pub fn join(first: &str, second: &str) -> String {
+    let files = second.splitn(3, '\n').nth(2).unwrap_or_default();
+    format!("{first}{files}")
+}
+
 /// Adds the files of one path of the policy. A path that ends with '/' is a folder.
 fn list(path: &str, must_exist: bool, files: &mut Vec<String>) -> Result<(), String> {
     let name = path.trim_end_matches('/');
@@ -382,7 +390,7 @@ fn files(text: &str) -> Result<BTreeMap<&str, (&str, &str)>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add, make, plain};
+    use super::{add, join, make, plain};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
 
@@ -430,6 +438,20 @@ mod tests {
             .map(|most| plain(name, device, most));
         fs::remove_dir_all(&folder).unwrap();
         assert_eq!(counts, [Ok((5, 20)), Ok((5, 20)), Ok((3, 12)), Ok((2, 8))]);
+    }
+
+    /// `join` gives one manifest for the files of two manifests: the two lines at the start
+    /// one time, the files of the first manifest, and then the files of the second one. A
+    /// manifest with no file adds nothing.
+    #[test]
+    fn join_gives_one_manifest_for_the_files_of_two_manifests() {
+        let start = "zerotrust manifest 1\nblock 1048576\n";
+        let first = format!("{start}file 5 a-b/three\nhash of three\n");
+        let second = format!("{start}file 3 a/one\nhash of one\nfile 0 a/two\n");
+        let both = format!("{first}file 3 a/one\nhash of one\nfile 0 a/two\n");
+        assert_eq!(join(&first, &second), both);
+        assert_eq!(join(&first, start), first);
+        assert_eq!(join(start, &second), second);
     }
 
     /// The sizes of files can have a sum above 2^64: a file with no data on the disk can say
