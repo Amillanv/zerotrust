@@ -230,7 +230,8 @@ fn sign(
     let newest = match number - 1 {
         0 => None,
         entry => {
-            let seal = seal_of(anchor, entry, key)?.ok_or_else(|| bad("certificate", entry))?;
+            let seal =
+                seal_of(anchor, entry, key)?.map_err(|not_good| bad("certificate", not_good))?;
             let sealed = read_seal(anchor, seal, key)?.ok_or_else(|| bad("seal", seal))?;
             Some((seal, sealed))
         }
@@ -364,14 +365,38 @@ fn anchor_key(anchor: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// Gives the number of the seal that the entry with this number names: its own number for a
-/// seal. The newest entry of an anchor can be a certificate (SPEC.md, decision 10). zerotrust
-/// examines it as it examines a seal: the signature must be good, and zerotrust makes the text
+/// seal. The newest entry of an anchor can be a certificate (SPEC.md, decision 10). Each
+/// certificate from the seal that it names to that entry must be good, and must name the same
+/// seal. Thus each seal file has the bytes that the certificate after it signed, back to the
+/// seal: that seal is the newest seal, and it is the seal of each of these validations.
+/// `Err` has the number of a certificate that is not good.
+fn seal_of(anchor: &Path, number: u64, key: &[u8]) -> Result<Result<u64, u64>, String> {
+    if anchor::certificate(anchor, number)?.is_none() {
+        return Ok(Ok(number));
+    }
+    let Some(seal) = named(anchor, number, key)? else {
+        return Ok(Err(number));
+    };
+    for between in seal + 1..number {
+        // A seal between the two: this certificate does not name the newest seal.
+        if anchor::certificate(anchor, between)?.is_none() {
+            return Ok(Err(number));
+        }
+        if named(anchor, between, key)? != Some(seal) {
+            return Ok(Err(between));
+        }
+    }
+    Ok(Ok(seal))
+}
+
+/// Examines the certificate with this number as zerotrust examines a seal, and gives the
+/// number of the seal that it names. The signature must be good, and zerotrust makes the text
 /// again from the files and from the place of the certificate. Thus a file with a different
-/// byte, a different number, and a text in a different form are not good. The seal that it
-/// names must be the newest seal before it. `None` is a certificate that is not good.
-fn seal_of(anchor: &Path, number: u64, key: &[u8]) -> Result<Option<u64>, String> {
+/// byte, a different number, and a text in a different form are not good. `None` is a
+/// certificate that is not good, or a seal.
+fn named(anchor: &Path, number: u64, key: &[u8]) -> Result<Option<u64>, String> {
     let Some(text) = anchor::certificate(anchor, number)? else {
-        return Ok(Some(number));
+        return Ok(None);
     };
     let read = |entry: u64, name: &str| anchor::read(anchor, entry, name);
     let (signature, before) = (read(number, "seal")?, read(number - 1, "seal")?);
@@ -379,25 +404,21 @@ fn seal_of(anchor: &Path, number: u64, key: &[u8]) -> Result<Option<u64>, String
     // zerotrust reads the text only if the signature is good for its bytes.
     let text = String::from_utf8(text).ok();
     let text = text.filter(|text| seal::is_good(&signature, key, text));
-    let named = text.as_deref().and_then(|text| {
+    Ok(text.as_deref().and_then(|text| {
         // Only the number of the seal and the outcome come from the text. zerotrust makes the
         // text again from them, from the files, and from the place of the certificate: a text
         // in a different form is not that text.
         let mut lines = text.lines();
         let named: u64 = lines.nth(2)?.strip_prefix("seal ")?.parse().ok()?;
         let outcome = lines.nth(2)?.strip_prefix("outcome ")?;
-        let known =
-            matches!(outcome, "ACCEPTED" | "REJECTED") || outcome.starts_with("INCOMPLETE: ");
+        // A validation that is not complete has a cause, and an empty measurement (SPEC.md,
+        // "Certificate"). The file `work` is a manifest that this program reads.
+        let judged = matches!(outcome, "ACCEPTED" | "REJECTED");
+        let known = judged || (outcome.starts_with("INCOMPLETE: ") && measurement.is_empty());
+        let manifest = std::str::from_utf8(&work).is_ok_and(manifest::is_manifest);
         let again = seal::certificate((number, named), &work, &measurement, outcome, &before);
-        (known && named < number && again == text).then_some(named)
-    });
-    // The seal that it names is the newest seal: each number between the two is a certificate.
-    for between in named.map_or(number, |named| named + 1)..number {
-        if anchor::certificate(anchor, between)?.is_none() {
-            return Ok(None);
-        }
-    }
-    Ok(named)
+        (known && manifest && named < number && again == text).then_some(named)
+    }))
 }
 
 /// The bytes of the policy and of the manifest of a seal, or `None` for a seal with a
@@ -469,8 +490,9 @@ fn verify(
     // the data with them.
     // The newest entry can be a certificate. `verify` examines it, and it uses the seal that
     // the certificate names (SPEC.md, decision 10).
-    let Some(number) = seal_of(&anchor, number, &key)? else {
-        return bad_signature("certificate", number);
+    let number = match seal_of(&anchor, number, &key)? {
+        Ok(number) => number,
+        Err(not_good) => return bad_signature("certificate", not_good),
     };
     let Some(sealed) = read_seal(&anchor, number, &key)? else {
         return bad_signature("seal", number);
@@ -644,8 +666,9 @@ fn judge(
     // zerotrust examines that the file keeps these bytes: the newest entry stays the same.
     let before = anchor::read(anchor, newest, "seal")?;
     // The newest entry can be a certificate: the validation uses the seal that it names.
-    let Some(number) = seal_of(anchor, newest, &key)? else {
-        return bad_signature("certificate", newest);
+    let number = match seal_of(anchor, newest, &key)? {
+        Ok(number) => number,
+        Err(not_good) => return bad_signature("certificate", not_good),
     };
     let Some(sealed) = read_seal(anchor, number, &key)? else {
         return bad_signature("seal", number);
@@ -691,7 +714,7 @@ fn judge(
     let anchored = || -> Result<bool, String> {
         let same = anchor::newest(anchor)? == newest && anchor_key(anchor)? == key;
         let same = same && anchor::read(anchor, newest, "seal")? == before;
-        let same = same && seal_of(anchor, newest, &key)? == Some(number);
+        let same = same && seal_of(anchor, newest, &key)? == Ok(number);
         Ok(held(new) && same && read_seal(anchor, number, &key)?.as_ref() == Some(&sealed))
     };
     // Only the status 0 of `stop` shows that no box is alive (SPEC.md, decision 10).
@@ -835,7 +858,8 @@ fn judge(
     // The certificate is complete here, before the passphrase: zerotrust reads no file of the
     // project after this line (SPEC.md, the row of Stage 3). The owner can wait a long time
     // at the question. Thus the anchor must be as it was at the start before the question,
-    // and after it: if not, zerotrust adds no certificate.
+    // and again directly before the folder gets its number: if not, zerotrust adds no
+    // certificate.
     let changed = "zerotrust added no certificate: the anchor is not as it was at the start of the validation. Run `verify`, and then run `validate` again.";
     let still = || anchored()?.then_some(()).ok_or(changed.to_string());
     still()?;
@@ -852,7 +876,6 @@ fn judge(
             "zerotrust added no certificate: the signature from `{key_file}` is not from the key of the anchor. Give the key with the fingerprint {fingerprint}."
         ));
     }
-    still()?;
     // The work folder gets the files only now, and it gets its number in one step: a number
     // that is in the anchor stops that step. zerotrust reads the files from the disk again
     // before it, as `seal` does.
@@ -862,20 +885,38 @@ fn judge(
         ("measurement", &measurement),
         ("seal", &signature),
     ];
-    for (name, bytes) in files {
-        anchor::write(new, name, bytes)?;
-    }
-    anchor::examine(new, &files)?;
-    // The last examination of the lock and of the anchor is directly before that one step.
-    still()?;
     let fail = |e: std::io::Error| format!("cannot write certificate {next} into the anchor: {e}.");
-    anchor::finish(anchor, new, next).map_err(fail)?;
-    // zerotrust keeps its folder open. Thus it knows if the folder that got the number is
-    // the folder that it made and examined: if not, it gives no line of a certificate.
+    let mut written = 0;
+    let mut add = || {
+        for (name, bytes) in files {
+            anchor::write(new, name, bytes)?;
+            written += 1;
+        }
+        anchor::examine(new, &files)?;
+        // The last examination of the lock and of the anchor is directly before that one step.
+        still()?;
+        anchor::finish(anchor, new, next).map_err(fail)
+    };
+    let added = add();
+    // After an error, zerotrust removes the files that it wrote into its folder, and no other
+    // file. Then the lock is empty again, and `validate` can remove it.
+    if added.is_err() && held(new) {
+        for (name, _) in &files[..written] {
+            let _ = fs::remove_file(new.join(name));
+        }
+    }
+    added?;
+    // zerotrust keeps its folder open. Thus it knows if the folder that got the number is the
+    // folder that it made and examined. If not, it takes the number back, and it gives no
+    // line of a certificate: Rust has no step that gives a number only to an open folder.
     let added = anchor.join(format!("seals/{next}"));
     if !held(&added) {
+        let back = match fs::rename(&added, new) {
+            Ok(()) => "zerotrust moved it back to the place of the lock",
+            Err(_) => "zerotrust cannot move it back",
+        };
         return Err(format!(
-            "`{}` is not the folder that zerotrust made: a different program changed the anchor at the last step. Run `verify`, and examine the anchor.",
+            "zerotrust added no certificate: a different program changed the anchor at the last step, and `{}` was not the folder that zerotrust made. {back}. Run `verify`, and examine the anchor.",
             added.display()
         ));
     }

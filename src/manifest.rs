@@ -367,6 +367,11 @@ fn bad() -> String {
     format!("{what}. Get the anchor back from a copy, or make a new anchor.")
 }
 
+/// Says if a text is a manifest in the form that this program reads.
+pub fn is_manifest(text: &str) -> bool {
+    files(text).is_ok()
+}
+
 /// Divides the text of a manifest into its files. Gives the size and the hashes of each path.
 fn files(text: &str) -> Result<BTreeMap<&str, (&str, &str)>, String> {
     let head = format!("zerotrust manifest 1\nblock {BLOCK}\n");

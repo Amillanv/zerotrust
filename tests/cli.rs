@@ -2998,9 +2998,13 @@ fn run_at_terminal_with(
     terminal(project, args, answer, variables, at_question, false, None)
 }
 
+/// The line that zerotrust gets on its input in `streams_at_terminal`.
+const INPUT_LINE: &str = "a line of the owner";
+
 /// Runs zerotrust at a false terminal, and gives the exit status, the standard output, and
-/// the error output of zerotrust. Each of the two outputs goes into a file of its own.
-/// `ssh-keygen` asks for the passphrase at the terminal, and not through these outputs.
+/// the error output of zerotrust. Each of the two outputs goes into a file of its own, and
+/// the input of zerotrust is a file with the line `INPUT_LINE`. `ssh-keygen` asks for the
+/// passphrase at the terminal, and not through these three.
 #[cfg(unix)]
 fn streams_at_terminal(
     project: &Path,
@@ -3008,16 +3012,13 @@ fn streams_at_terminal(
     answer: &str,
     variables: &[(&str, &Path)],
 ) -> (i32, String, String) {
-    let errors = project.with_file_name("errors");
-    let (status, output) = terminal(
-        project,
-        args,
-        answer,
-        variables,
-        &|| (),
-        false,
-        Some(&errors),
+    let (input, errors) = (
+        project.with_file_name("input"),
+        project.with_file_name("errors"),
     );
+    fs::write(&input, format!("{INPUT_LINE}\n")).unwrap();
+    let streams = Some((input.as_path(), errors.as_path()));
+    let (status, output) = terminal(project, args, answer, variables, &|| (), false, streams);
     (status, output, fs::read_to_string(errors).unwrap())
 }
 
@@ -3038,7 +3039,7 @@ fn terminal(
     variables: &[(&str, &Path)],
     at_question: &dyn Fn(),
     on_screen: bool,
-    errors: Option<&Path>,
+    streams: Option<(&Path, &Path)>,
 ) -> (i32, String) {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
@@ -3060,9 +3061,13 @@ fn terminal(
         true => String::new(),
         false => format!(" > {}", quote(out_text)),
     };
-    // With `errors`, the error output of zerotrust goes into that file.
-    let to = match errors {
-        Some(file) => format!("{to} 2> {}", quote(file.to_str().unwrap())),
+    // With `streams`, the input of zerotrust is the first file, and its error output goes
+    // into the second file.
+    let to = match streams {
+        Some((input, errors)) => {
+            let (input, errors) = (input.to_str().unwrap(), errors.to_str().unwrap());
+            format!("{to} < {} 2> {}", quote(input), quote(errors))
+        }
         None => to,
     };
     let line = format!("{}{to}; echo $? > {}", words.join(" "), quote(status_text));
@@ -3960,7 +3965,8 @@ fn stops(project: &Path) -> usize {
 /// outputs, and it counts the files and the bytes there: here the two numbers are at the
 /// limits. What the submission prints is not in the output of zerotrust, and not in its error
 /// output: zerotrust runs at the false terminal here, and each of its two outputs goes into
-/// a file. The anchor has no lock after the validation.
+/// a file. zerotrust gets one line on its input, and `execute` does not get that line. The
+/// anchor has no lock after the validation.
 #[cfg(unix)]
 #[test]
 fn validate_starts_execute_as_the_policy_gives_it_and_counts_the_outputs() {
@@ -4231,35 +4237,50 @@ fn a_change_while_stop_runs_is_found_before_execute() {
 
 /// If zerotrust cannot remove its lock, one line says that, with the path and with what to
 /// do: a lock that stays stops each `seal` and each `validate`. zerotrust removes only an
-/// empty folder: it deletes no file that a different program wrote. Here the last `stop`
-/// puts a file into the lock. Thus the removal fails on each computer, also for a user who
-/// can write each file. A work folder with a file that zerotrust did not write gets no
-/// number: zerotrust adds no certificate.
+/// empty folder, and before that only the files that it wrote there: it deletes no file that
+/// a different program wrote. Here the last `stop` puts a file into the lock. Thus the
+/// removal fails on each computer, also for a user who can write each file. A work folder
+/// with a file that zerotrust did not write gets no number: zerotrust adds no certificate.
+/// In the second case, the file has the name of a file of a certificate: zerotrust does not
+/// write over it, and it does not remove it.
 #[test]
 fn a_lock_that_zerotrust_cannot_remove_gets_a_line() {
-    // `stop` changes the lock only after `evaluate` wrote its file.
-    let evaluate = "echo \"score 1\"\necho judged > judged.txt";
-    let stop = "[ ! -e judged.txt ] || echo more > ../anchor/new/more";
-    let (project, anchor) = judge_project("validate_lock_stays", evaluate, stop);
-    let (status, output) = validate(&project, &anchor);
-    let new = anchor.join("new");
-    // The number of the error is 66 on macOS, and 39 on Linux.
-    let start = format!(
-        "{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n{APPROVE}zerotrust cannot remove the lock `{}`: Directory not empty (os error ",
-        new.display()
-    );
-    let end = format!(
-        "). If that folder is there, delete it before the next `seal` or `validate`.\nERROR zerotrust added nothing to the anchor: `{}` is not what zerotrust wrote. If a different program writes into the anchor, stop it. Then run the command again.\n",
-        new.display()
-    );
-    assert!(
-        output.starts_with(&start) && output.ends_with(&end),
-        "{output}"
-    );
-    assert_eq!(output.lines().count(), 6, "{output}");
-    assert_eq!(status, 2);
-    assert_eq!(fs::read_to_string(new.join("more")).unwrap(), "more\n");
-    assert!(!anchor.join("seals/2").exists());
+    for file in ["more", "seal"] {
+        // `stop` changes the lock only after `evaluate` wrote its file.
+        let evaluate = "echo \"score 1\"\necho judged > judged.txt";
+        let stop = format!("[ ! -e judged.txt ] || echo more > ../anchor/new/{file}");
+        let name = format!("validate_lock_stays_{file}");
+        let (project, anchor) = judge_project(&name, evaluate, &stop);
+        let (status, output) = validate(&project, &anchor);
+        let new = anchor.join("new");
+        // The number of the error is 66 on macOS, and 39 on Linux.
+        let start = format!(
+            "{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n{APPROVE}zerotrust cannot remove the lock `{}`: Directory not empty (os error ",
+            new.display()
+        );
+        // zerotrust finds the file `more` when it examines the folder, and the file `seal`
+        // when it writes its own file with that name.
+        let not_written = match file {
+            "more" => new.clone(),
+            _ => new.join("seal"),
+        };
+        let end = format!(
+            "). If that folder is there, delete it before the next `seal` or `validate`.\nERROR zerotrust added nothing to the anchor: `{}` is not what zerotrust wrote. If a different program writes into the anchor, stop it. Then run the command again.\n",
+            not_written.display()
+        );
+        assert!(
+            output.starts_with(&start) && output.ends_with(&end),
+            "{file}: {output}"
+        );
+        assert_eq!(output.lines().count(), 6, "{file}: {output}");
+        assert_eq!(status, 2, "{file}");
+        // Only the file of `stop` is in the lock: the files of zerotrust are not there.
+        let things = fs::read_dir(&new).unwrap();
+        let names: Vec<_> = things.map(|thing| thing.unwrap().file_name()).collect();
+        assert_eq!(names, [file], "{file}");
+        assert_eq!(fs::read_to_string(new.join(file)).unwrap(), "more\n");
+        assert!(!anchor.join("seals/2").exists(), "{file}");
+    }
 }
 
 /// zerotrust gives a judgment only while it has the lock that it made: with no lock, a
@@ -4344,29 +4365,28 @@ fn an_anchor_that_changes_during_the_validation_gives_no_judgment() {
     // A file in `seals` is not a seal, and a file `key.pub` with one more line is not the key
     // that `init` wrote: zerotrust cannot examine the anchor.
     let cases = [
-        ("not_a_seal", "seals/more", "more` is not a seal."),
+        (
+            "not_a_seal",
+            "seals/more",
+            "`ANCHOR/seals/more` is not a seal. zerotrust did not make it. Move it out of the anchor.",
+        ),
         (
             "key",
             "key.pub",
-            "the file `key.pub` of the anchor is not a key",
+            "the file `key.pub` of the anchor is not a key that `init` wrote. Get the anchor back from a copy.",
         ),
     ];
-    for (name, file, detail) in cases {
+    for (name, file, error) in cases {
         let evaluate = format!("echo more >> ../anchor/{file}\necho \"score 1\"");
         let name = format!("validate_anchor_{name}");
         let (project, anchor) = judge_project(&name, &evaluate, "");
-        let (status, output) = validate(&project, &anchor);
-        // The cause comes first. Then zerotrust reads the anchor again before a signature, and
-        // the error of that read is the last line: no certificate.
-        let cause =
-            "Outcome: INCOMPLETE: zerotrust cannot examine the anchor after `evaluate`\nERROR ";
-        assert_eq!(status, 2, "{name}");
-        assert!(
-            output.starts_with(&format!("{ONE_ANSWER}~ "))
-                && output.contains(cause)
-                && output.matches(detail).count() == 2,
-            "{name}: {output}"
-        );
+        // The detail and the cause come first. Then zerotrust reads the anchor again before a
+        // signature, and the error of that read is the last line: no certificate.
+        let error = error.replace("ANCHOR", anchor.to_str().unwrap());
+        let cause = "zerotrust cannot examine the anchor after `evaluate`";
+        let expected =
+            format!("{ONE_ANSWER}~ {error}\nOutcome: INCOMPLETE: {cause}\nERROR {error}\n");
+        assert_eq!(validate(&project, &anchor), (2, expected), "{name}");
     }
 }
 
@@ -4618,8 +4638,9 @@ fn a_link_above_the_outputs_gives_error_or_incomplete() {
 /// After `execute`, `validate` runs `evaluate` as the sealed policy gives it, in the same way
 /// as `execute`: each argument with no change, an empty environment, and no input. What
 /// `evaluate` prints is the measurement, and its status 0 gives ACCEPTED (SPEC.md, the row of
-/// Stage 3). `evaluate` reads the outputs. Its error output goes to no place. `stop` runs
-/// after `evaluate` also.
+/// Stage 3). `evaluate` reads the outputs. Its error output goes to no place: the error
+/// output of zerotrust is empty. zerotrust gets one line on its input, and `evaluate` does
+/// not get that line. `stop` runs after `evaluate` also.
 #[cfg(unix)]
 #[test]
 fn validate_runs_evaluate_on_the_outputs_and_gives_the_measurement_and_the_outcome() {
@@ -4631,10 +4652,11 @@ fn validate_runs_evaluate_on_the_outputs_and_gives_the_measurement_and_the_outco
     let (anchor_text, key_text) = (anchor.to_str().unwrap(), key.to_str().unwrap());
     let args = ["validate", "--anchor", anchor_text, "--key", key_text];
     let mark = [("ZT_MARK", Path::new("a value of the owner"))];
-    let (status, output) = run_at_terminal_with(&project, &args, passphrase(), &mark, &|| ());
+    let (status, output, errors) = streams_at_terminal(&project, &args, passphrase(), &mark);
     let measurement = "46 bytes. arguments=--strict mark= input= answer=answer\\n";
     let expected = judged(ONE_ANSWER, measurement, "ACCEPTED");
     assert_eq!(key_word(&key, &output), expected);
+    assert_eq!(errors, "");
     assert_eq!(status, 0);
     assert_eq!(stops(&project), 3);
     assert!(!anchor.join("new").exists());
@@ -5269,29 +5291,33 @@ fn the_manifest_of_a_certificate_has_its_files_in_byte_order_of_the_path() {
 /// The SHA-256 of a file with no bytes, from `shasum -a 256`.
 const NONE_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// A manifest with no file, and its SHA-256 from `shasum -a 256`.
+const NO_FILES: &str = "zerotrust manifest 1\nblock 1048576\n";
+const NO_FILES_HASH: &str = "f5a54557936c1f71f1a4f7d466ee06e9425ecbf78f9a67234f307a0b5c1c1958";
+
 /// Puts a certificate at a number of the anchor by hand: the files `work` and `measurement`
-/// with no bytes, this text, and the signature of the owner for the text. The signature is
-/// from the real `ssh-keygen`, and the real `ssh-keygen` accepts it.
-fn certificate_by_hand(anchor: &Path, number: u64, text: &str) {
+/// with these bytes, this text, and the signature of the owner for the text. The signature
+/// is from the real `ssh-keygen`, and the real `ssh-keygen` accepts it.
+fn certificate_by_hand(anchor: &Path, number: u64, text: &str, files: [&str; 2]) {
     let folder = anchor.join(format!("seals/{number}"));
     fs::create_dir(&folder).unwrap();
-    for file in ["work", "measurement"] {
-        fs::write(folder.join(file), "").unwrap();
-    }
+    fs::write(folder.join("work"), files[0]).unwrap();
+    fs::write(folder.join("measurement"), files[1]).unwrap();
     let file = folder.join("certificate");
     fs::write(&file, text).unwrap();
     sign_file_by_hand(anchor, number, &file, &owner_key(anchor), NAMESPACE);
     assert!(real_ssh_keygen_accepts(anchor, &folder.join("seal"), &file));
 }
 
-/// The seven lines of the text of a good certificate, for files with no bytes.
+/// The seven lines of the text of a good certificate, for a manifest with no file and a
+/// measurement with no bytes.
 fn lines_by_hand(anchor: &Path, number: u64, seal: u64, outcome: &str) -> Vec<String> {
     let before = sha256_of(&anchor.join(format!("seals/{}/seal", number - 1)));
     vec![
         "zerotrust certificate 1".to_string(),
         format!("number {number}"),
         format!("seal {seal}"),
-        format!("work {NONE_HASH}"),
+        format!("work {NO_FILES_HASH}"),
         format!("measurement {NONE_HASH}"),
         format!("outcome {outcome}"),
         format!("before {before}"),
@@ -5341,7 +5367,8 @@ fn a_certificate_in_a_different_form_gives_fail_also_with_the_signature_of_the_o
         let (project, anchor) = sealed_iris_project(&format!("certificate_form_{name}"));
         let mut lines = lines_by_hand(&anchor, 2, 1, "ACCEPTED");
         change(&mut lines);
-        certificate_by_hand(&anchor, 2, &format!("{}\n", lines.join("\n")));
+        let text = format!("{}\n", lines.join("\n"));
+        certificate_by_hand(&anchor, 2, &text, [NO_FILES, ""]);
         let fingerprint = real_fingerprint(&anchor.join("key.pub"));
         let expected = match name {
             "good" => (0, format!("PASS seal 1 {fingerprint}\n")),
@@ -5350,14 +5377,30 @@ fn a_certificate_in_a_different_form_gives_fail_also_with_the_signature_of_the_o
         assert_eq!(verify(&project, &anchor), expected, "{name}");
     }
     // The outcome of a validation that is not complete has a cause: that form is good also.
-    let (project, anchor) = sealed_iris_project("certificate_form_incomplete");
-    let lines = lines_by_hand(&anchor, 2, 1, "INCOMPLETE: `evaluate` had the status 3");
-    certificate_by_hand(&anchor, 2, &format!("{}\n", lines.join("\n")));
-    assert_eq!(verify(&project, &anchor).0, 0);
+    // Its measurement must be empty (SPEC.md, "Certificate"): with a measurement, the
+    // certificate is not good, also when its text has the hash of that measurement.
+    let score = "755a933294401c63f11c8c530dccc29cc505c0535ef1cbe4d3e64ed8920e325b";
+    for (name, measurement, hash, status) in [
+        ("incomplete", "", NONE_HASH, 0),
+        ("incomplete_measurement", "score 1\n", score, 1),
+    ] {
+        let (project, anchor) = sealed_iris_project(&format!("certificate_form_{name}"));
+        let mut lines = lines_by_hand(&anchor, 2, 1, "INCOMPLETE: `evaluate` had the status 3");
+        lines[4] = format!("measurement {hash}");
+        let text = format!("{}\n", lines.join("\n"));
+        certificate_by_hand(&anchor, 2, &text, [NO_FILES, measurement]);
+        assert_eq!(verify(&project, &anchor).0, status, "{name}");
+    }
+    // The file `work` must be a manifest: here it has no bytes, and the text has its hash.
+    let (project, anchor) = sealed_iris_project("certificate_form_not_a_manifest");
+    let mut lines = lines_by_hand(&anchor, 2, 1, "ACCEPTED");
+    lines[3] = format!("work {NONE_HASH}");
+    certificate_by_hand(&anchor, 2, &format!("{}\n", lines.join("\n")), ["", ""]);
+    assert_eq!(verify(&project, &anchor), bad_certificate(2));
     // A text with no line end after its last line is not the text that zerotrust writes.
     let (project, anchor) = sealed_iris_project("certificate_form_no_end");
     let lines = lines_by_hand(&anchor, 2, 1, "ACCEPTED");
-    certificate_by_hand(&anchor, 2, &lines.join("\n"));
+    certificate_by_hand(&anchor, 2, &lines.join("\n"), [NO_FILES, ""]);
     assert_eq!(verify(&project, &anchor), bad_certificate(2));
 }
 
@@ -5375,7 +5418,8 @@ fn a_certificate_that_names_a_seal_that_is_not_the_newest_seal_gives_fail() {
         assert_eq!(seal(&project, &anchor).0, 0);
         fs::copy("tests/data/iris.data", &data).unwrap();
         let lines = lines_by_hand(&anchor, 3, named, "ACCEPTED");
-        certificate_by_hand(&anchor, 3, &format!("{}\n", lines.join("\n")));
+        let text = format!("{}\n", lines.join("\n"));
+        certificate_by_hand(&anchor, 3, &text, [NO_FILES, ""]);
         let expected = match named {
             1 => bad_certificate(3),
             _ => (1, "FAIL data/iris.data: changed, block 1\n".to_string()),
@@ -5396,13 +5440,42 @@ fn a_different_newest_certificate_during_the_validation_gives_no_judgment() {
     let (project, anchor) = judge_project("validate_anchor_other", evaluate, "");
     let text = |outcome: &str| format!("{}\n", lines_by_hand(&anchor, 2, 1, outcome).join("\n"));
     // The second certificate comes first: its files go into the folder `other`.
-    certificate_by_hand(&anchor, 2, &text("ACCEPTED"));
+    certificate_by_hand(&anchor, 2, &text("ACCEPTED"), [NO_FILES, ""]);
     fs::rename(anchor.join("seals/2"), anchor.with_file_name("other")).unwrap();
-    certificate_by_hand(&anchor, 2, &text("REJECTED"));
+    certificate_by_hand(&anchor, 2, &text("REJECTED"), [NO_FILES, ""]);
     assert_eq!(verify(&project, &anchor).0, 0);
     let expected = format!("{ONE_ANSWER}{}", no_certificate("evaluate"));
     assert_eq!(validate(&project, &anchor), (2, expected));
     assert_eq!(entry(&anchor, 2, "certificate"), text("ACCEPTED"));
     assert_eq!(verify(&project, &anchor).0, 0);
     assert!(!anchor.join("seals/3").exists() && !anchor.join("new").exists());
+}
+
+/// Each certificate between the newest seal and the newest certificate must be good. Thus
+/// the seal that `verify` uses is the seal whose file the first certificate after it signed.
+/// Here the anchor has seal 1 and two certificates. Then a different seal 1 of the owner
+/// comes into the place of seal 1, with the data that it has: it is the seal 1 of a second
+/// anchor with the same key, and that anchor gives `PASS`. The two certificates have no
+/// change, and the newest one is good for the one before it. The first one is not good for
+/// the new seal file: `verify` gives FAIL for it.
+#[test]
+fn a_different_seal_below_two_certificates_gives_fail() {
+    let (project, anchor) = judge_project("certificate_chain", "echo \"score 1\"", "");
+    for _ in 0..2 {
+        let _ = fs::remove_dir_all(project.join("outputs"));
+        assert_eq!(validate(&project, &anchor).0, 0);
+    }
+    let other = anchor.with_file_name("other-anchor");
+    fs::create_dir(&other).unwrap();
+    fs::copy(anchor.join("key.pub"), other.join("key.pub")).unwrap();
+    fs::copy("tests/data/bezdekIris.data", project.join("data/iris.data")).unwrap();
+    assert_eq!(seal(&project, &other).0, 0);
+    let fingerprint = real_fingerprint(&anchor.join("key.pub"));
+    let pass = (0, format!("PASS seal 1 {fingerprint}\n"));
+    assert_eq!(verify(&project, &other), pass);
+    for file in ["policy", "manifest", "seal"] {
+        let from = other.join("seals/1").join(file);
+        fs::copy(from, anchor.join("seals/1").join(file)).unwrap();
+    }
+    assert_eq!(verify(&project, &anchor), bad_certificate(2));
 }
