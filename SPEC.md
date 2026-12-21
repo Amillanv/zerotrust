@@ -65,7 +65,7 @@ One word has one meaning.
 | Verdict | `PASS` (status 0). `FAIL` (status 1): a change that the rules do not permit. `ERROR` (status 2): the check is not complete. |
 | Submission | The work of an agent that the owner judges: one folder of the project. It runs in a box: a closed place that the commands of the policy make, for example a container. Its outputs are the files that it writes there, in a second folder. In the two folders, each thing must be plain: a folder, or a file with one name, on the file system of the project. |
 | Outcome | The result of one validation. `ACCEPTED` (status 0): the evaluation says that the outputs meet the criteria. `REJECTED` (status 10): it says that they do not. `INCOMPLETE` (status 11): the evaluation gave no judgment. A time limit can give only `INCOMPLETE`. |
-| Certificate | The signature of the owner on the record of one validation. The record has a type, a format version, the number of the certificate, and the number of its seal. It has the manifest of the submission and the outputs, the measurement, and the outcome. It has the hash of the seal or the certificate before it. The measurement is what `evaluate` printed. |
+| Certificate | The signature of the owner on the record of one validation. The record has a type, a format version, the number of the certificate, and the number of its seal. It has the manifest of the submission and the outputs, the measurement, and the outcome. For `INCOMPLETE`, it has the manifest of the submission only, and an empty measurement. It has the hash of the seal or the certificate before it. The measurement is what `evaluate` printed. |
 
 ## Stages
 
