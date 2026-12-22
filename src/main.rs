@@ -82,36 +82,38 @@ fn command() -> Result<ExitCode, String> {
             println!("zerotrust {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
-        ("init", Some((None, None, None, None))) => init(),
-        ("init", Some((anchor, Some(key), None, None))) => init_key(anchor, key),
-        ("seal", Some((anchor, Some(key), None, None))) => seal(anchor, key),
-        ("seal", Some((_, None, None, None))) => Err("`seal` needs `--key <key file>`: the owner signs each seal.".into()),
-        ("verify", Some((anchor, key, fingerprint, lowest))) => verify(anchor, key, fingerprint, lowest),
-        ("validate", Some((anchor, Some(key), None, None))) => validate(anchor, key),
-        ("validate", Some((_, None, None, None))) => Err("`validate` needs `--key <key file>`: the owner signs each certificate.".into()),
-        _ => Err("Use: zerotrust <init | seal | verify | validate | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>]. See SPEC.md.".into()),
+        ("init", Some((None, None, None, None, None))) => init(),
+        ("init", Some((anchor, Some(key), None, None, None))) => init_key(anchor, key),
+        ("seal", Some((anchor, Some(key), None, None, None))) => seal(anchor, key),
+        ("seal", Some((_, None, None, None, None))) => Err("`seal` needs `--key <key file>`: the owner signs each seal.".into()),
+        ("verify", Some((anchor, key, fingerprint, lowest, certificate))) => verify(anchor, key, fingerprint, lowest, certificate),
+        ("validate", Some((anchor, Some(key), None, None, None))) => validate(anchor, key),
+        ("validate", Some((_, None, None, None, None))) => Err("`validate` needs `--key <key file>`: the owner signs each certificate.".into()),
+        _ => Err("Use: zerotrust <init | seal | verify | validate | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>] [--certificate <number>]. See SPEC.md.".into()),
     }
 }
 
-/// The values of the flags `--anchor`, `--key`, `--fingerprint`, and `--seal-at-least`.
-type Flags<'a> = (Flag<'a>, Flag<'a>, Flag<'a>, Flag<'a>);
+/// The values of the flags `--anchor`, `--key`, `--fingerprint`, `--seal-at-least`, and
+/// `--certificate`.
+type Flags<'a> = (Flag<'a>, Flag<'a>, Flag<'a>, Flag<'a>, Flag<'a>);
 type Flag<'a> = Option<&'a str>;
 
-/// Reads the flags after the command: `--anchor <folder>`, `--key <file>`, and
-/// `--fingerprint <fingerprint>`, each one time at the most, in each order. Gives `None` for
-/// each other argument.
+/// Reads the flags after the command, each one time at the most, in each order. Gives `None`
+/// for each other argument.
 fn flags<'a>(args: &[&'a str]) -> Option<Flags<'a>> {
-    let (mut anchor, mut key, mut fingerprint, mut lowest) = (None, None, None, None);
+    let (mut anchor, mut key, mut fingerprint) = (None, None, None);
+    let (mut lowest, mut certificate) = (None, None);
     for pair in args.chunks(2) {
         match pair {
             ["--anchor", value] if anchor.is_none() => anchor = Some(*value),
             ["--key", value] if key.is_none() => key = Some(*value),
             ["--fingerprint", value] if fingerprint.is_none() => fingerprint = Some(*value),
             ["--seal-at-least", value] if lowest.is_none() => lowest = Some(*value),
+            ["--certificate", value] if certificate.is_none() => certificate = Some(*value),
             _ => return None,
         }
     }
-    Some((anchor, key, fingerprint, lowest))
+    Some((anchor, key, fingerprint, lowest, certificate))
 }
 
 /// Writes a new file. It does not replace a file that is there. Then it does the check of
@@ -374,7 +376,7 @@ fn seal_of(anchor: &Path, number: u64, key: &[u8]) -> Result<Result<u64, u64>, S
     if anchor::certificate(anchor, number)?.is_none() {
         return Ok(Ok(number));
     }
-    let Some(seal) = named(anchor, number, key)? else {
+    let Some((seal, ..)) = named(anchor, number, key)? else {
         return Ok(Err(number));
     };
     for between in seal + 1..number {
@@ -382,19 +384,23 @@ fn seal_of(anchor: &Path, number: u64, key: &[u8]) -> Result<Result<u64, u64>, S
         if anchor::certificate(anchor, between)?.is_none() {
             return Ok(Err(number));
         }
-        if named(anchor, between, key)? != Some(seal) {
+        if named(anchor, between, key)?.map(|certificate| certificate.0) != Some(seal) {
             return Ok(Err(between));
         }
     }
     Ok(Ok(seal))
 }
 
-/// Examines the certificate with this number as zerotrust examines a seal, and gives the
-/// number of the seal that it names. The signature must be good, and zerotrust makes the text
-/// again from the files and from the place of the certificate. Thus a file with a different
-/// byte, a different number, and a text in a different form are not good. `None` is a
-/// certificate that is not good, or a seal.
-fn named(anchor: &Path, number: u64, key: &[u8]) -> Result<Option<u64>, String> {
+/// What a good certificate says: the number of the seal that it names, its outcome, and its
+/// file `work`, the manifest of the submission and the outputs.
+type Certificate = (u64, String, String);
+
+/// Examines the certificate with this number as zerotrust examines a seal, and gives what it
+/// says. The signature must be good, and zerotrust makes the text again from the files and
+/// from the place of the certificate. Thus a file with a different byte, a different number,
+/// and a text in a different form are not good. `None` is a certificate that is not good, or
+/// a seal.
+fn named(anchor: &Path, number: u64, key: &[u8]) -> Result<Option<Certificate>, String> {
     let Some(text) = anchor::certificate(anchor, number)? else {
         return Ok(None);
     };
@@ -418,9 +424,10 @@ fn named(anchor: &Path, number: u64, key: &[u8]) -> Result<Option<u64>, String> 
         let cause = outcome.strip_prefix("INCOMPLETE: ");
         let known =
             judged || (cause.is_some_and(|cause| !cause.is_empty()) && measurement.is_empty());
-        let manifest = std::str::from_utf8(&work).is_ok_and(manifest::is_manifest);
+        let manifest = std::str::from_utf8(&work).ok()?;
         let again = seal::certificate((number, named), &work, &measurement, outcome, &before);
-        (known && manifest && named < number && again == text).then_some(named)
+        let good = known && manifest::is_manifest(manifest) && named < number && again == text;
+        good.then(|| (named, outcome.to_string(), manifest.to_string()))
     }))
 }
 
@@ -444,21 +451,33 @@ fn read_seal(anchor: &Path, number: u64, key: &[u8]) -> Result<Sealed, String> {
 /// Examines the newest seal of the anchor, and then compares the project with it. Prints one
 /// line for each difference, or the one line of the good verdict. With an expected fingerprint,
 /// it first examines that the key of the anchor is the key that the owner expects. The owner
-/// gives the expected fingerprint as a value, or with the key file (SPEC.md, decision 8).
+/// gives the expected fingerprint as a value, or with the key file (SPEC.md, decision 8). With
+/// the number of a certificate, the last line is the outcome of that certificate.
 fn verify(
     flag: Option<&str>,
     key_file: Option<&str>,
     expected: Option<&str>,
     lowest: Option<&str>,
+    certificate: Option<&str>,
 ) -> Result<ExitCode, String> {
-    // The number of a seal, as zerotrust writes it: 1 or higher, digits only, with no zero at
-    // the start.
-    let lowest = lowest.map(|text| {
-        let number = text.parse::<u64>().ok();
-        let number = number.filter(|number| *number > 0 && number.to_string() == text);
-        number.ok_or("`--seal-at-least` needs a number of a seal, 1 or higher, for example `--seal-at-least 13`.")
-    });
-    let lowest = lowest.transpose()?;
+    // A number of the anchor, as zerotrust writes it: 1 or higher, digits only, with no zero
+    // at the start.
+    let as_number = |text: Option<&str>, error: &str| match text {
+        None => Ok(None),
+        Some(text) => {
+            let number = text.parse::<u64>().ok();
+            let number = number.filter(|number| *number > 0 && number.to_string() == text);
+            number.map(Some).ok_or(error.to_string())
+        }
+    };
+    let lowest = as_number(
+        lowest,
+        "`--seal-at-least` needs a number of a seal, 1 or higher, for example `--seal-at-least 13`.",
+    )?;
+    let certificate = as_number(
+        certificate,
+        "`--certificate` needs the number of a certificate, for example `--certificate 3`. The last line of `validate` shows it.",
+    )?;
     if key_file.is_some() && expected.is_some() {
         return Err("give `verify` the flag `--key` or the flag `--fingerprint`, not the two. Each one gives the expected fingerprint.".into());
     }
@@ -508,11 +527,71 @@ fn verify(
         ));
         return Ok(ExitCode::from(FAIL));
     }
-    if compare(number, &sealed, "FAIL")?.is_none() {
+    let Some(rules) = compare(number, &sealed, "FAIL")? else {
+        return Ok(ExitCode::from(FAIL));
+    };
+    let Some(entry) = certificate else {
+        line(&format!("PASS seal {number} {found}"));
+        return Ok(ExitCode::SUCCESS);
+    };
+    outcome(&anchor, entry, number, &key, rules.validate)
+}
+
+/// Gives the outcome of one certificate, after `verify` did its work (SPEC.md, the row of
+/// Stage 3). The certificate must be good, and it must name the newest seal: a new seal takes
+/// back each judgment before it. The submission must have the bytes that the certificate
+/// has, and the outputs of a judgment also. Then one line gives the outcome, as the last line
+/// of `validate` does. zerotrust runs no command of the policy here.
+fn outcome(
+    anchor: &Path,
+    entry: u64,
+    seal: u64,
+    key: &[u8],
+    section: Option<policy::Validate>,
+) -> Result<ExitCode, String> {
+    if anchor::certificate(anchor, entry)?.is_none() {
+        return Err(format!(
+            "the anchor has no certificate {entry}: that number is a seal, or it is absent. The last line of `validate` shows the number of a certificate."
+        ));
+    }
+    let Some((named, outcome, work)) = named(anchor, entry, key)? else {
+        return bad_signature("certificate", entry);
+    };
+    if named != seal {
+        line(&format!(
+            "FAIL certificate {entry}: it names seal {named}, but the newest seal is seal {seal}"
+        ));
         return Ok(ExitCode::from(FAIL));
     }
-    line(&format!("PASS seal {number} {found}"));
-    Ok(ExitCode::SUCCESS)
+    // Only a certificate by hand can name a seal with no section: `validate` makes none.
+    let Some(policy::Validate { folders, .. }) = section else {
+        return Err(format!(
+            "the policy of seal {seal} has no section `validate`, and certificate {entry} names that seal. zerotrust cannot know which folders the certificate has. Examine the anchor."
+        ));
+    };
+    // A validation that is not complete has the submission only (SPEC.md, "Certificate").
+    let (word, status) = word_of(&outcome);
+    let folders = match word {
+        "INCOMPLETE" => &folders[..1],
+        _ => &folders[..],
+    };
+    if !files_agree(&work, folders, "FAIL")? {
+        return Ok(ExitCode::from(FAIL));
+    }
+    let fingerprint = seal::fingerprint(key);
+    line(&format!(
+        "{word} certificate {entry} seal {seal} {fingerprint}"
+    ));
+    Ok(ExitCode::from(status))
+}
+
+/// The word and the exit status of an outcome (SPEC.md, "Outcome").
+fn word_of(outcome: &str) -> (&'static str, u8) {
+    match outcome {
+        "ACCEPTED" => ("ACCEPTED", 0),
+        "REJECTED" => ("REJECTED", 10),
+        _ => ("INCOMPLETE", 11),
+    }
 }
 
 /// Prints the FAIL line for a seal or a certificate with a signature that is not good.
@@ -550,21 +629,27 @@ fn compare(
         Some(_) => Some("the policy changed"),
         None => Some("absent"),
     };
-    let mut same = difference.is_none();
     if let Some(what) = difference {
         line(&format!("{word} {name}: {what}"));
     }
-    let now = manifest::build(&rules.paths, false)?;
-    for (path, sign, detail) in manifest::differences(manifest, &now)? {
+    let same = files_agree(manifest, &rules.paths, word)? && difference.is_none();
+    Ok(same.then_some(rules))
+}
+
+/// Compares the files of these paths with a manifest: of a seal, or of a certificate. Prints
+/// one line for each difference, after `word`. Says if the files have no difference.
+fn files_agree(manifest: &str, paths: &[String], word: &str) -> Result<bool, String> {
+    let now = manifest::build(paths, false)?;
+    let differences = manifest::differences(manifest, &now)?;
+    for (path, sign, detail) in &differences {
         let what = match sign {
             '+' => "new file".to_string(),
             '-' => "absent".to_string(),
             _ => format!("changed, {detail}"),
         };
         line(&format!("{word} {path}: {what}"));
-        same = false;
     }
-    Ok(same.then_some(rules))
+    Ok(differences.is_empty())
 }
 
 /// Starts one command of the sealed policy as it is (SPEC.md, decision 10): no shell, no
@@ -928,11 +1013,7 @@ fn judge(
         ));
     }
     // Only this line starts with the word of an outcome, and only a certificate gives it.
-    let (word, status) = match outcome.as_str() {
-        "ACCEPTED" => ("ACCEPTED", 0),
-        "REJECTED" => ("REJECTED", 10),
-        _ => ("INCOMPLETE", 11),
-    };
+    let (word, status) = word_of(&outcome);
     line(&format!(
         "{word} certificate {next} seal {number} {fingerprint}"
     ));
