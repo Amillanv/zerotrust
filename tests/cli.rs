@@ -3948,9 +3948,15 @@ fn validate(project: &Path, anchor: &Path) -> (i32, String) {
     (status, key_word(&key, &output))
 }
 
-/// Puts the word `KEY` in the place of the fingerprint of a key in an output.
+/// Puts the word `KEY` in the place of the fingerprint of a key in an output. The word must
+/// come only from the fingerprint: an output of zerotrust that has the word stops the test.
 fn key_word(key: &Path, output: &str) -> String {
-    output.replace(&real_fingerprint(&key.with_extension("pub")), "KEY")
+    let fingerprint = real_fingerprint(&key.with_extension("pub"));
+    assert!(
+        !output.replace(&fingerprint, "").contains("KEY"),
+        "{output}"
+    );
+    output.replace(&fingerprint, "KEY")
 }
 
 /// Gives the number of times that `stop` ran in a project of `box_project`.
@@ -5478,4 +5484,90 @@ fn a_different_seal_below_two_certificates_gives_fail() {
         fs::copy(from, anchor.join("seals/1").join(file)).unwrap();
     }
     assert_eq!(verify(&project, &anchor), bad_certificate(2));
+}
+
+/// A measurement has a limit of 1048576 bytes: above it, `validate` gives `INCOMPLETE`, and
+/// the certificate of that outcome has an empty measurement (SPEC.md, the row of Stage 3).
+/// Thus zerotrust writes no judgment with a longer measurement, and it does not use one: such
+/// a certificate is not good, also with the signature of the owner. Here the test makes each
+/// certificate by hand. A measurement at the limit is good, and one byte more is not.
+#[test]
+fn a_certificate_with_a_measurement_above_its_limit_gives_fail() {
+    for outcome in ["ACCEPTED", "REJECTED"] {
+        for (name, bytes, good) in [("at", 1048576, true), ("above", 1048577, false)] {
+            let folder = format!("certificate_limit_{}_{name}", outcome.to_lowercase());
+            let (project, anchor) = sealed_iris_project(&folder);
+            let measurement = "y".repeat(bytes);
+            // The text has the hash of the measurement: `shasum` makes it from a file.
+            let file = anchor.with_file_name("measurement");
+            fs::write(&file, &measurement).unwrap();
+            let mut lines = lines_by_hand(&anchor, 2, 1, outcome);
+            lines[4] = format!("measurement {}", sha256_of(&file));
+            let text = format!("{}\n", lines.join("\n"));
+            certificate_by_hand(&anchor, 2, &text, [NO_FILES, &measurement]);
+            let fingerprint = real_fingerprint(&anchor.join("key.pub"));
+            let expected = match good {
+                true => (0, format!("PASS seal 1 {fingerprint}\n")),
+                false => bad_certificate(2),
+            };
+            assert_eq!(verify(&project, &anchor), expected, "{outcome}, {name}");
+        }
+    }
+}
+
+/// `validate` writes a cause after the words `INCOMPLETE: ` each time. A certificate with
+/// those words and no cause is not in the form of zerotrust: it is not good, also with the
+/// signature of the owner. A cause of one character is good.
+#[test]
+fn a_certificate_that_is_not_complete_and_has_no_cause_gives_fail() {
+    for (name, outcome, good) in [
+        ("one", "INCOMPLETE: a", true),
+        ("none", "INCOMPLETE: ", false),
+    ] {
+        let (project, anchor) = sealed_iris_project(&format!("certificate_cause_{name}"));
+        let lines = lines_by_hand(&anchor, 2, 1, outcome);
+        let text = format!("{}\n", lines.join("\n"));
+        assert!(text.contains(&format!("\noutcome {outcome}\nbefore ")));
+        certificate_by_hand(&anchor, 2, &text, [NO_FILES, ""]);
+        let fingerprint = real_fingerprint(&anchor.join("key.pub"));
+        let expected = match good {
+            true => (0, format!("PASS seal 1 {fingerprint}\n")),
+            false => bad_certificate(2),
+        };
+        assert_eq!(verify(&project, &anchor), expected, "{name}");
+    }
+}
+
+/// zerotrust writes the files of a certificate only into the lock folder that it made. The
+/// owner can wait a long time at the question for the passphrase. Here a different folder
+/// comes into the place of the lock in that time, as the lock of a different command does.
+/// zerotrust gives no judgment, the anchor gets no certificate, and that folder gets no file:
+/// a signed certificate must not be in a folder that zerotrust does not have. zerotrust does
+/// not remove that folder: it did not make it.
+#[cfg(unix)]
+#[test]
+fn a_different_folder_at_the_place_of_the_lock_gets_no_file_of_the_certificate() {
+    let (project, anchor) = judge_project("certificate_question_lock", "echo \"score 1\"", "");
+    let key = owner_key(&anchor);
+    let (anchor_text, key_text) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+    let args = ["validate", "--anchor", anchor_text, "--key", key_text];
+    let (new, aside) = (anchor.join("new"), anchor.join("aside"));
+    let other = || {
+        fs::rename(&new, &aside).unwrap();
+        fs::create_dir(&new).unwrap();
+    };
+    let (status, output) = run_at_terminal_with(&project, &args, passphrase(), &[], &other);
+    let expected = format!(
+        "{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n{APPROVE}ERROR zerotrust added no certificate: the anchor is not as it was at the start of the validation. Run `verify`, and then run `validate` again.\n"
+    );
+    assert_eq!((status, output), (2, expected));
+    let names = |folder: &Path| {
+        let things = fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = things.map(|thing| thing.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&new), [""; 0]);
+    assert_eq!(names(&aside), [""; 0]);
+    assert!(!anchor.join("seals/2").exists());
 }

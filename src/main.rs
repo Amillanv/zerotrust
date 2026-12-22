@@ -411,10 +411,13 @@ fn named(anchor: &Path, number: u64, key: &[u8]) -> Result<Option<u64>, String> 
         let mut lines = text.lines();
         let named: u64 = lines.nth(2)?.strip_prefix("seal ")?.parse().ok()?;
         let outcome = lines.nth(2)?.strip_prefix("outcome ")?;
-        // A validation that is not complete has a cause, and an empty measurement (SPEC.md,
+        // A judgment has a measurement in its limit: `validate` writes no other one. A
+        // validation that is not complete has a cause, and an empty measurement (SPEC.md,
         // "Certificate"). The file `work` is a manifest that this program reads.
-        let judged = matches!(outcome, "ACCEPTED" | "REJECTED");
-        let known = judged || (outcome.starts_with("INCOMPLETE: ") && measurement.is_empty());
+        let judged = matches!(outcome, "ACCEPTED" | "REJECTED") && measurement.len() as u64 <= MOST;
+        let cause = outcome.strip_prefix("INCOMPLETE: ");
+        let known =
+            judged || (cause.is_some_and(|cause| !cause.is_empty()) && measurement.is_empty());
         let manifest = std::str::from_utf8(&work).is_ok_and(manifest::is_manifest);
         let again = seal::certificate((number, named), &work, &measurement, outcome, &before);
         (known && manifest && named < number && again == text).then_some(named)
@@ -888,6 +891,11 @@ fn judge(
     let fail = |e: std::io::Error| format!("cannot write certificate {next} into the anchor: {e}.");
     let mut written = 0;
     let mut add = || {
+        // The owner can wait a long time at the question. A different folder can be at the
+        // place of the lock after it: zerotrust writes no signed file into such a folder.
+        if !held(new) {
+            return Err(changed.to_string());
+        }
         for (name, bytes) in files {
             anchor::write(new, name, bytes)?;
             written += 1;
@@ -907,16 +915,15 @@ fn judge(
     }
     added?;
     // zerotrust keeps its folder open. Thus it knows if the folder that got the number is the
-    // folder that it made and examined. If not, it takes the number back, and it gives no
-    // line of a certificate: Rust has no step that gives a number only to an open folder.
+    // folder that it made and examined: Rust has no step that gives a number only to an open
+    // folder. If not, the rename gave the number to a folder of a different program. zerotrust
+    // gives no line of a certificate, and it does not move that folder again: the owner does.
+    // No step of zerotrust can do more. A program that can write the anchor can put a copy of
+    // the signed certificate there at each later moment also (SPEC.md, "Limits").
     let added = anchor.join(format!("seals/{next}"));
     if !held(&added) {
-        let back = match fs::rename(&added, new) {
-            Ok(()) => "zerotrust moved it back to the place of the lock",
-            Err(_) => "zerotrust cannot move it back",
-        };
         return Err(format!(
-            "zerotrust added no certificate: a different program changed the anchor at the last step, and `{}` was not the folder that zerotrust made. {back}. Run `verify`, and examine the anchor.",
+            "zerotrust gives no judgment: a different program changed the anchor at the last step. zerotrust cannot see that `{}` is the folder that it made, and it did not examine that folder. A copy of the certificate that you signed can be there, and `verify` accepts such a copy. Move that folder out of the anchor, run `verify`, and then run `validate` again.",
             added.display()
         ));
     }
