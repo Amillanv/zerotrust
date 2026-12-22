@@ -5537,3 +5537,37 @@ fn a_certificate_that_is_not_complete_and_has_no_cause_gives_fail() {
         assert_eq!(verify(&project, &anchor), expected, "{name}");
     }
 }
+
+/// zerotrust writes the files of a certificate only into the lock folder that it made. The
+/// owner can wait a long time at the question for the passphrase. Here a different folder
+/// comes into the place of the lock in that time, as the lock of a different command does.
+/// zerotrust gives no judgment, the anchor gets no certificate, and that folder gets no file:
+/// a signed certificate must not be in a folder that zerotrust does not have. zerotrust does
+/// not remove that folder: it did not make it.
+#[cfg(unix)]
+#[test]
+fn a_different_folder_at_the_place_of_the_lock_gets_no_file_of_the_certificate() {
+    let (project, anchor) = judge_project("certificate_question_lock", "echo \"score 1\"", "");
+    let key = owner_key(&anchor);
+    let (anchor_text, key_text) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+    let args = ["validate", "--anchor", anchor_text, "--key", key_text];
+    let (new, aside) = (anchor.join("new"), anchor.join("aside"));
+    let other = || {
+        fs::rename(&new, &aside).unwrap();
+        fs::create_dir(&new).unwrap();
+    };
+    let (status, output) = run_at_terminal_with(&project, &args, passphrase(), &[], &other);
+    let expected = format!(
+        "{ONE_ANSWER}Measurement: 8 bytes. score 1\\n\nOutcome: ACCEPTED\n{APPROVE}ERROR zerotrust added no certificate: the anchor is not as it was at the start of the validation. Run `verify`, and then run `validate` again.\n"
+    );
+    assert_eq!((status, output), (2, expected));
+    let names = |folder: &Path| {
+        let things = fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = things.map(|thing| thing.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&new), [""; 0]);
+    assert_eq!(names(&aside), [""; 0]);
+    assert!(!anchor.join("seals/2").exists());
+}

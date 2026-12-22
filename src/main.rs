@@ -891,6 +891,11 @@ fn judge(
     let fail = |e: std::io::Error| format!("cannot write certificate {next} into the anchor: {e}.");
     let mut written = 0;
     let mut add = || {
+        // The owner can wait a long time at the question. A different folder can be at the
+        // place of the lock after it: zerotrust writes no signed file into such a folder.
+        if !held(new) {
+            return Err(changed.to_string());
+        }
         for (name, bytes) in files {
             anchor::write(new, name, bytes)?;
             written += 1;
@@ -911,12 +916,14 @@ fn judge(
     added?;
     // zerotrust keeps its folder open. Thus it knows if the folder that got the number is the
     // folder that it made and examined: Rust has no step that gives a number only to an open
-    // folder. If not, it gives no line of a certificate, and it moves nothing: it did not
-    // make the folder that is there.
+    // folder. If not, the rename gave the number to a folder of a different program. zerotrust
+    // gives no line of a certificate, and it does not move that folder again: the owner does.
+    // No step of zerotrust can do more. A program that can write the anchor can put a copy of
+    // the signed certificate there at each later moment also (SPEC.md, "Limits").
     let added = anchor.join(format!("seals/{next}"));
     if !held(&added) {
         return Err(format!(
-            "zerotrust gives no judgment: a different program changed the anchor at the last step, and `{}` is not the folder that zerotrust made. zerotrust did not move it. Run `verify`, and examine the anchor.",
+            "zerotrust gives no judgment: a different program changed the anchor at the last step. zerotrust cannot see that `{}` is the folder that it made, and it did not examine that folder. A copy of the certificate that you signed can be there, and `verify` accepts such a copy. Move that folder out of the anchor, run `verify`, and then run `validate` again.",
             added.display()
         ));
     }
