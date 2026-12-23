@@ -5867,3 +5867,44 @@ fn a_number_that_is_not_a_certificate_of_the_anchor_gives_error() {
     let result = verify_certificate(&project, &anchor, "2");
     assert_eq!(result, (2, error.to_string()));
 }
+
+/// Each certificate gives its own outcome, for its own files. Here the anchor has two
+/// certificates of seal 1, with a different submission, different outputs, and a different
+/// outcome: certificate 2 with `ACCEPTED`, and certificate 3 with `REJECTED`. The project has
+/// the files of one of them: that one gives its outcome, and the other one gives FAIL.
+/// `verify --certificate` runs no command of the policy: here each of the three commands adds
+/// one line to a file at each run, and that file gets no line.
+#[test]
+fn each_certificate_gives_its_own_outcome_for_its_own_files() {
+    let execute = "echo execute >> runs.log\n/bin/cp candidate/status.txt outputs/status.txt";
+    let evaluate = "echo evaluate >> runs.log\nread status < candidate/status.txt\n\
+        echo \"score 1\"\nexit $status";
+    let scripts = [execute, evaluate, "echo stop >> runs.log"];
+    let (project, anchor) = scripts_project("verify_certificate_own", [5, 3, 100], scripts);
+    let submit = |status: &str| {
+        fs::write(project.join("candidate/status.txt"), status).unwrap();
+    };
+    for (status, expected) in [("00\n", 0), ("10\n", 10)] {
+        let _ = fs::remove_dir_all(project.join("outputs"));
+        submit(status);
+        let (status, output) = validate(&project, &anchor);
+        assert_eq!(status, expected, "{output}");
+    }
+    let runs = fs::read_to_string(project.join("runs.log")).unwrap();
+    assert_eq!(runs.lines().count(), 10, "{runs}");
+    let accepted = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    let rejected = (10, outcome_line(&anchor, "REJECTED", 3, 1));
+    let other =
+        "FAIL candidate/status.txt: changed, block 1\nFAIL outputs/status.txt: changed, block 1\n";
+    let other = (1, other.to_string());
+    // The project has the files of certificate 3.
+    assert_eq!(verify_certificate(&project, &anchor, "3"), rejected);
+    assert_eq!(verify_certificate(&project, &anchor, "2"), other);
+    // The files of certificate 2 come back.
+    submit("00\n");
+    fs::write(project.join("outputs/status.txt"), "00\n").unwrap();
+    assert_eq!(verify_certificate(&project, &anchor, "2"), accepted);
+    assert_eq!(verify_certificate(&project, &anchor, "3"), other);
+    assert_eq!(fs::read_to_string(project.join("runs.log")).unwrap(), runs);
+    assert!(!anchor.join("new").exists() && !anchor.join("seals/4").exists());
+}

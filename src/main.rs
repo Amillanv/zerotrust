@@ -373,18 +373,18 @@ fn anchor_key(anchor: &Path) -> Result<Vec<u8>, String> {
 /// seal: that seal is the newest seal, and it is the seal of each of these validations.
 /// `Err` has the number of a certificate that is not good.
 fn seal_of(anchor: &Path, number: u64, key: &[u8]) -> Result<Result<u64, u64>, String> {
-    if anchor::certificate(anchor, number)?.is_none() {
+    let Some(text) = anchor::certificate(anchor, number)? else {
         return Ok(Ok(number));
-    }
-    let Some((seal, ..)) = named(anchor, number, key)? else {
+    };
+    let Some((seal, ..)) = named(anchor, number, key, text)? else {
         return Ok(Err(number));
     };
     for between in seal + 1..number {
         // A seal between the two: this certificate does not name the newest seal.
-        if anchor::certificate(anchor, between)?.is_none() {
+        let Some(text) = anchor::certificate(anchor, between)? else {
             return Ok(Err(number));
-        }
-        if named(anchor, between, key)?.map(|certificate| certificate.0) != Some(seal) {
+        };
+        if named(anchor, between, key, text)?.map(|certificate| certificate.0) != Some(seal) {
             return Ok(Err(between));
         }
     }
@@ -396,14 +396,17 @@ fn seal_of(anchor: &Path, number: u64, key: &[u8]) -> Result<Result<u64, u64>, S
 type Certificate = (u64, String, String);
 
 /// Examines the certificate with this number as zerotrust examines a seal, and gives what it
-/// says. The signature must be good, and zerotrust makes the text again from the files and
-/// from the place of the certificate. Thus a file with a different byte, a different number,
-/// and a text in a different form are not good. `None` is a certificate that is not good, or
-/// a seal.
-fn named(anchor: &Path, number: u64, key: &[u8]) -> Result<Option<Certificate>, String> {
-    let Some(text) = anchor::certificate(anchor, number)? else {
-        return Ok(None);
-    };
+/// says. `text` is its file `certificate`: the function that asks reads that file one time,
+/// and it knows from that read that the number is a certificate. The signature must be good,
+/// and zerotrust makes the text again from the files and from the place of the certificate.
+/// Thus a file with a different byte, a different number, and a text in a different form are
+/// not good. `None` is a certificate that is not good.
+fn named(
+    anchor: &Path,
+    number: u64,
+    key: &[u8],
+    text: Vec<u8>,
+) -> Result<Option<Certificate>, String> {
     let read = |entry: u64, name: &str| anchor::read(anchor, entry, name);
     let (signature, before) = (read(number, "seal")?, read(number - 1, "seal")?);
     let (work, measurement) = (read(number, "work")?, read(number, "measurement")?);
@@ -549,12 +552,12 @@ fn outcome(
     key: &[u8],
     section: Option<policy::Validate>,
 ) -> Result<ExitCode, String> {
-    if anchor::certificate(anchor, entry)?.is_none() {
+    let Some(text) = anchor::certificate(anchor, entry)? else {
         return Err(format!(
             "the anchor has no certificate {entry}: that number is a seal, or it is absent. The last line of `validate` shows the number of a certificate."
         ));
-    }
-    let Some((named, outcome, work)) = named(anchor, entry, key)? else {
+    };
+    let Some((named, outcome, work)) = named(anchor, entry, key, text)? else {
         return bad_signature("certificate", entry);
     };
     if named != seal {
