@@ -89,7 +89,7 @@ pub fn newest(anchor: &Path) -> Result<u64, String> {
         let expected = index as u64 + 1;
         if *number != expected {
             return Err(format!(
-                "seal {expected} is absent from the anchor, but seal {number} is there. A seal was deleted. Get the anchor back from a copy."
+                "number {expected} is absent from the anchor, but number {number} is there. A seal or a certificate was deleted. Get the anchor back from a copy."
             ));
         }
     }
