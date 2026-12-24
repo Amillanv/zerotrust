@@ -89,7 +89,8 @@ fn command() -> Result<ExitCode, String> {
         ("verify", Some((anchor, key, fingerprint, lowest, certificate))) => verify(anchor, key, fingerprint, lowest, certificate),
         ("validate", Some((anchor, Some(key), None, None, None))) => validate(anchor, key),
         ("validate", Some((_, None, None, None, None))) => Err("`validate` needs `--key <key file>`: the owner signs each certificate.".into()),
-        _ => Err("Use: zerotrust <init | seal | verify | validate | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>] [--certificate <number>]. See SPEC.md.".into()),
+        ("audit", Some((anchor, None, None, None, None))) => audit(anchor),
+        _ => Err("Use: zerotrust <init | seal | verify | validate | audit | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>] [--certificate <number>]. See SPEC.md.".into()),
     }
 }
 
@@ -599,6 +600,56 @@ fn outcome(
         "{word} certificate {entry} seal {seal} {fingerprint}"
     ));
     Ok(ExitCode::from(status))
+}
+
+/// Examines each seal and each certificate of the anchor, from the number 1 to the newest
+/// number, and shows one line for each (SPEC.md, the row of Stage 3). The signature of each
+/// one must be good for the key of the anchor, with its number and the hash of the seal file
+/// before it. A certificate must name the newest seal before it. A line shows the fingerprint
+/// of that key, and the line of a certificate shows its outcome. It does not start with the
+/// word of an outcome: `audit` does not compare a file of the project, and thus it gives no
+/// judgment. It does not find that the newest numbers are absent (SPEC.md, "Limits"): the
+/// last line shows the newest number that it examined.
+fn audit(flag: Option<&str>) -> Result<ExitCode, String> {
+    let anchor = anchor::find(flag)?;
+    let newest = anchor::newest(&anchor)?;
+    if newest == 0 {
+        return Err("the anchor has no seal. Run `zerotrust seal` first.".into());
+    }
+    let key = anchor_key(&anchor)?;
+    let fingerprint = seal::fingerprint(&key);
+    // `seal` is the newest seal before a number: `validate` gives a certificate no other one.
+    let (mut seal, mut good) = (0, true);
+    for number in 1..=newest {
+        let (what, text) = match anchor::certificate(&anchor, number)? {
+            None => {
+                seal = number;
+                let sealed = read_seal(&anchor, number, &key)?;
+                ("seal", sealed.map(|_| format!("seal {number}")))
+            }
+            Some(text) => {
+                let named = named(&anchor, number, &key, text)?.filter(|named| named.0 == seal);
+                let text = |(_, outcome, _): Certificate| {
+                    format!("certificate {number} seal {seal} {}", word_of(&outcome).0)
+                };
+                ("certificate", named.map(text))
+            }
+        };
+        match text {
+            Some(text) => line(&format!("{text} {fingerprint}")),
+            None => {
+                bad_signature(what, number)?;
+                good = false;
+            }
+        }
+    }
+    if !good {
+        return Ok(ExitCode::from(FAIL));
+    }
+    line(&format!(
+        "PASS anchor: each number from 1 to {newest} is good"
+    ));
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The word and the exit status of an outcome (SPEC.md, "Outcome").
