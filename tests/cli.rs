@@ -5571,3 +5571,436 @@ fn a_different_folder_at_the_place_of_the_lock_gets_no_file_of_the_certificate()
     assert_eq!(names(&aside), [""; 0]);
     assert!(!anchor.join("seals/2").exists());
 }
+
+/// Runs `verify` with the anchor and the number of a certificate as flags.
+fn verify_certificate(project: &Path, anchor: &Path, number: &str) -> (i32, String) {
+    let anchor = anchor.to_str().unwrap();
+    let flags = ["verify", "--anchor", anchor, "--certificate", number];
+    run(project, &flags)
+}
+
+/// The line of `verify --certificate` for a certificate that agrees with the project: the
+/// outcome, the number of the certificate, the number of its seal, and the fingerprint of
+/// the key of the anchor. It is the last line of `validate` for that certificate.
+fn outcome_line(anchor: &Path, outcome: &str, number: u64, seal: u64) -> String {
+    let fingerprint = real_fingerprint(&anchor.join("key.pub"));
+    format!("{outcome} certificate {number} seal {seal} {fingerprint}\n")
+}
+
+/// `verify --certificate <number>` first does what `verify` does. Then it gives the outcome
+/// of that certificate (SPEC.md, the row of Stage 3): one line that starts with the outcome,
+/// and the status of that outcome. It runs no command of the policy, and it adds nothing to
+/// the anchor. A certificate that is not the newest number of the anchor gives its outcome
+/// also: it names the newest seal.
+#[test]
+fn verify_with_a_certificate_gives_the_outcome_of_that_certificate() {
+    for (name, evaluate, outcome, status) in [
+        ("accepted", "echo \"score 1\"", "ACCEPTED", 0),
+        ("rejected", "echo \"score 0\"\nexit 10", "REJECTED", 10),
+        ("incomplete", "echo \"score 1\"\nexit 3", "INCOMPLETE", 11),
+    ] {
+        let name = format!("verify_certificate_{name}");
+        let (project, anchor) = judge_project(&name, evaluate, "");
+        assert_eq!(validate(&project, &anchor).0, status, "{name}");
+        let stops_before = stops(&project);
+        let expected = (status, outcome_line(&anchor, outcome, 2, 1));
+        assert_eq!(
+            verify_certificate(&project, &anchor, "2"),
+            expected,
+            "{name}"
+        );
+        // A second validation: the anchor has the certificates 2 and 3 of seal 1.
+        fs::remove_dir_all(project.join("outputs")).unwrap();
+        assert_eq!(validate(&project, &anchor).0, status, "{name}");
+        let stops_before = stops_before + 3;
+        for number in [2, 3] {
+            let expected = (status, outcome_line(&anchor, outcome, number, 1));
+            let result = verify_certificate(&project, &anchor, &number.to_string());
+            assert_eq!(result, expected, "{name}, {number}");
+        }
+        assert_eq!(stops(&project), stops_before, "{name}");
+        assert!(
+            !anchor.join("new").exists() && !anchor.join("seals/4").exists(),
+            "{name}"
+        );
+    }
+}
+
+/// The certificate, the submission, and the outputs must agree (SPEC.md, the row of Stage
+/// 3). A changed byte in the submission or in the outputs gives FAIL, with one line for each
+/// difference, as `verify` gives it for a protected file. A new file and an absent file are
+/// differences also. `verify` with no certificate does not examine these folders: the seal
+/// does not protect them. The certificate of a validation that is not complete has the
+/// submission only: a change of the outputs is no difference for it.
+#[test]
+fn a_changed_byte_in_the_submission_or_the_outputs_gives_fail() {
+    let (project, anchor) = judge_project("verify_certificate_bytes", "echo \"score 1\"", "");
+    assert_eq!(validate(&project, &anchor).0, 0);
+    let good = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    let pass = verify(&project, &anchor);
+    assert_eq!(pass.0, 0);
+    // A changed file keeps its size here: thus its line names the block only.
+    let cases = [
+        ("outputs/answer.txt", Some("ANSWER\n"), "changed, block 1"),
+        (
+            "candidate/solve.txt",
+            Some("the work of an AGENT\n"),
+            "changed, block 1",
+        ),
+        ("outputs/answer.txt", None, "absent"),
+        ("candidate/solve.txt", None, "absent"),
+        ("outputs/more.txt", Some("more\n"), "new file"),
+        ("candidate/more.txt", Some("more\n"), "new file"),
+    ];
+    for (file, bytes, what) in cases {
+        let path = project.join(file);
+        let before = fs::read(&path).ok();
+        match bytes {
+            Some(bytes) => fs::write(&path, bytes).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        let fail = (1, format!("FAIL {file}: {what}\n"));
+        assert_eq!(verify_certificate(&project, &anchor, "2"), fail, "{file}");
+        assert_eq!(verify(&project, &anchor), pass, "{file}");
+        match before {
+            Some(before) => fs::write(&path, before).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        assert_eq!(verify_certificate(&project, &anchor, "2"), good, "{file}");
+    }
+    // Two differences give two lines, in byte order of the path. No folder of the outputs
+    // gives the line of its file.
+    fs::remove_dir_all(project.join("outputs")).unwrap();
+    fs::write(project.join("candidate/more.txt"), "more\n").unwrap();
+    let fail = "FAIL candidate/more.txt: new file\nFAIL outputs/answer.txt: absent\n";
+    let result = verify_certificate(&project, &anchor, "2");
+    assert_eq!(result, (1, fail.to_string()));
+    let evaluate = "echo \"score 1\"\nexit 3";
+    let (project, anchor) = judge_project("verify_certificate_bytes_incomplete", evaluate, "");
+    assert_eq!(validate(&project, &anchor).0, 11);
+    let good = (11, outcome_line(&anchor, "INCOMPLETE", 2, 1));
+    assert_eq!(verify_certificate(&project, &anchor, "2"), good);
+    fs::write(project.join("outputs/answer.txt"), "ANSWER\n").unwrap();
+    assert_eq!(verify_certificate(&project, &anchor, "2"), good);
+    fs::remove_dir_all(project.join("outputs")).unwrap();
+    assert_eq!(verify_certificate(&project, &anchor, "2"), good);
+    fs::write(
+        project.join("candidate/solve.txt"),
+        "the work of an AGENT\n",
+    )
+    .unwrap();
+    let fail = "FAIL candidate/solve.txt: changed, block 1\n";
+    let result = verify_certificate(&project, &anchor, "2");
+    assert_eq!(result, (1, fail.to_string()));
+}
+
+/// A changed byte in a file of the certificate gives FAIL (SPEC.md, the row of Stage 3). A
+/// certificate has four files. Here it is the newest number of the anchor, or the number
+/// before a newest certificate. The text of certificate 3 has the hash of the file `seal` of
+/// certificate 2: with a change of that file, certificate 3 is not good.
+#[test]
+fn a_changed_byte_in_a_file_of_the_certificate_gives_fail() {
+    for newest in [2, 3] {
+        for file in ["certificate", "work", "measurement", "seal"] {
+            let name = format!("verify_certificate_file_{file}_{newest}");
+            let (project, anchor) = judge_project(&name, "echo \"score 1\"", "");
+            for _ in 2..=newest {
+                let _ = fs::remove_dir_all(project.join("outputs"));
+                assert_eq!(validate(&project, &anchor).0, 0, "{name}");
+            }
+            let good = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+            assert_eq!(verify_certificate(&project, &anchor, "2"), good, "{name}");
+            // One bit of the first byte changes: the file keeps its size.
+            let path = anchor.join("seals/2").join(file);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            fs::write(&path, bytes).unwrap();
+            let bad = if file == "seal" { newest } else { 2 };
+            let result = verify_certificate(&project, &anchor, "2");
+            assert_eq!(result, bad_certificate(bad), "{name}");
+        }
+    }
+}
+
+/// A certificate of an older seal gives FAIL (SPEC.md, the row of Stage 3): a new seal takes
+/// back each judgment before it. Here the owner makes seal 3 after certificate 2 of seal 1.
+/// No file of the project changed. A validation after seal 3 gives certificate 4, and that
+/// certificate gives its outcome. An older certificate that is not good gives FAIL also.
+#[test]
+fn a_certificate_of_a_seal_that_is_not_the_newest_seal_gives_fail() {
+    let (project, anchor) = judge_project("verify_certificate_older", "echo \"score 1\"", "");
+    assert_eq!(validate(&project, &anchor).0, 0);
+    let good = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    assert_eq!(verify_certificate(&project, &anchor, "2"), good);
+    assert_eq!(seal(&project, &anchor).0, 0);
+    let fingerprint = real_fingerprint(&anchor.join("key.pub"));
+    let pass = (0, format!("PASS seal 3 {fingerprint}\n"));
+    assert_eq!(verify(&project, &anchor), pass);
+    let older = "FAIL certificate 2: it names seal 1, but the newest seal is seal 3\n";
+    let older = (1, older.to_string());
+    assert_eq!(verify_certificate(&project, &anchor, "2"), older);
+    fs::remove_dir_all(project.join("outputs")).unwrap();
+    assert_eq!(validate(&project, &anchor).0, 0);
+    let good = (0, outcome_line(&anchor, "ACCEPTED", 4, 3));
+    assert_eq!(verify_certificate(&project, &anchor, "4"), good);
+    assert_eq!(verify_certificate(&project, &anchor, "2"), older);
+    let path = anchor.join("seals/2/measurement");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        verify_certificate(&project, &anchor, "2"),
+        bad_certificate(2)
+    );
+    assert_eq!(verify_certificate(&project, &anchor, "4"), good);
+}
+
+/// `verify --certificate` first does what `verify` does: a difference of a protected file,
+/// a different expected fingerprint, and a number of the newest seal that is too low give
+/// the lines of `verify`, and no line of an outcome. Here the submission changed also: no
+/// line says so, because `verify` stops before the certificate.
+#[test]
+fn verify_with_a_certificate_first_does_what_verify_does() {
+    let (project, anchor) = judge_project("verify_certificate_first", "echo \"score 1\"", "");
+    assert_eq!(validate(&project, &anchor).0, 0);
+    let anchor_text = anchor.to_str().unwrap();
+    let fingerprint = real_fingerprint(&anchor.join("key.pub"));
+    let flags = ["verify", "--anchor", anchor_text, "--certificate", "2"];
+    let with = |more: &[&str]| run(&project, &[&flags[..], more].concat());
+    let good = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    assert_eq!(with(&[]), good);
+    assert_eq!(with(&["--seal-at-least", "1"]), good);
+    assert_eq!(with(&["--fingerprint", &fingerprint]), good);
+    fs::write(
+        project.join("candidate/solve.txt"),
+        "the work of an AGENT\n",
+    )
+    .unwrap();
+    let low = "FAIL number of the newest seal: expected 2 or higher, found 1\n";
+    assert_eq!(with(&["--seal-at-least", "2"]), (1, low.to_string()));
+    let second = make_key(&anchor.with_file_name("."), "second", "ed25519");
+    let second = real_fingerprint(&second.with_extension("pub"));
+    let key =
+        format!("FAIL key of the anchor: expected the fingerprint {second}, found {fingerprint}\n");
+    assert_eq!(with(&["--fingerprint", &second]), (1, key));
+    fs::copy("tests/data/bezdekIris.data", project.join("data/iris.data")).unwrap();
+    let data = (1, "FAIL data/iris.data: changed, block 1\n".to_string());
+    assert_eq!(with(&[]), data);
+    assert_eq!(verify(&project, &anchor), data);
+}
+
+/// The number must be a certificate of the anchor. A seal, and a number that the anchor
+/// does not have, give ERROR: zerotrust has no outcome to give, and that is not a pass. The
+/// value is a number as zerotrust writes it. Only `verify` accepts the flag, and only one
+/// time. A certificate by hand that names a seal with no section `validate` gives ERROR
+/// also: zerotrust cannot know which folders that certificate has.
+#[test]
+fn a_number_that_is_not_a_certificate_of_the_anchor_gives_error() {
+    let (project, anchor) = judge_project("verify_certificate_number", "echo \"score 1\"", "");
+    assert_eq!(validate(&project, &anchor).0, 0);
+    for number in ["1", "3", "18446744073709551615"] {
+        let error = format!(
+            "ERROR the anchor has no certificate {number}: that number is a seal, or it is absent. The last line of `validate` shows the number of a certificate.\n"
+        );
+        let result = verify_certificate(&project, &anchor, number);
+        assert_eq!(result, (2, error), "{number}");
+    }
+    for value in [
+        "",
+        "x",
+        "0",
+        "+2",
+        "02",
+        "-1",
+        " 2",
+        "2 ",
+        "18446744073709551616",
+    ] {
+        let (status, output) = verify_certificate(&project, &anchor, value);
+        assert_eq!(status, 2, "{value:?}: {output}");
+        let start = "ERROR `--certificate` needs the number of a certificate";
+        assert!(output.starts_with(start), "{value:?}: {output}");
+        assert_eq!(output.lines().count(), 1, "{value:?}: {output}");
+    }
+    let anchor_text = anchor.to_str().unwrap();
+    let key = owner_key(&anchor);
+    let key_text = key.to_str().unwrap();
+    let certificate = ["--certificate", "2"];
+    let cases = [
+        [
+            &["verify", "--anchor", anchor_text][..],
+            &certificate,
+            &certificate,
+        ]
+        .concat(),
+        [
+            &["validate", "--anchor", anchor_text, "--key", key_text][..],
+            &certificate,
+        ]
+        .concat(),
+        [
+            &["seal", "--anchor", anchor_text, "--key", key_text][..],
+            &certificate,
+        ]
+        .concat(),
+        [&["init"][..], &certificate].concat(),
+    ];
+    for flags in cases {
+        let (status, output) = run(&project, &flags);
+        assert_eq!(status, 2, "{flags:?}: {output}");
+        assert!(
+            output.starts_with("ERROR Use: zerotrust"),
+            "{flags:?}: {output}"
+        );
+    }
+    assert!(!anchor.join("seals/3").exists() && !anchor.join("new").exists());
+    let (project, anchor) = sealed_iris_project("verify_certificate_no_section");
+    let lines = lines_by_hand(&anchor, 2, 1, "ACCEPTED");
+    certificate_by_hand(
+        &anchor,
+        2,
+        &format!("{}\n", lines.join("\n")),
+        [NO_FILES, ""],
+    );
+    assert_eq!(verify(&project, &anchor).0, 0);
+    let error = "ERROR the policy of seal 1 has no section `validate`, and certificate 2 names that seal. zerotrust cannot know which folders the certificate has. Examine the anchor.\n";
+    let result = verify_certificate(&project, &anchor, "2");
+    assert_eq!(result, (2, error.to_string()));
+}
+
+/// Each certificate gives its own outcome, for its own files. Here the anchor has two
+/// certificates of seal 1, with a different submission, different outputs, and a different
+/// outcome: certificate 2 with `ACCEPTED`, and certificate 3 with `REJECTED`. The project has
+/// the files of one of them: that one gives its outcome, and the other one gives FAIL.
+/// `evaluate` reads the outputs only, and not the submission (SPEC.md, "Limits").
+/// `verify --certificate` runs no command of the policy: here each of the three commands adds
+/// one line to a file at each run, and that file gets no line.
+#[test]
+fn each_certificate_gives_its_own_outcome_for_its_own_files() {
+    let execute = "echo execute >> runs.log\n/bin/cp candidate/status.txt outputs/status.txt";
+    let evaluate = "echo evaluate >> runs.log\nread status < outputs/status.txt\n\
+        echo \"score 1\"\nexit $status";
+    let scripts = [execute, evaluate, "echo stop >> runs.log"];
+    let (project, anchor) = scripts_project("verify_certificate_own", [5, 3, 100], scripts);
+    let submit = |status: &str| {
+        fs::write(project.join("candidate/status.txt"), status).unwrap();
+    };
+    for (status, expected) in [("00\n", 0), ("10\n", 10)] {
+        let _ = fs::remove_dir_all(project.join("outputs"));
+        submit(status);
+        let (status, output) = validate(&project, &anchor);
+        assert_eq!(status, expected, "{output}");
+    }
+    let runs = fs::read_to_string(project.join("runs.log")).unwrap();
+    assert_eq!(runs.lines().count(), 10, "{runs}");
+    let accepted = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    let rejected = (10, outcome_line(&anchor, "REJECTED", 3, 1));
+    let other =
+        "FAIL candidate/status.txt: changed, block 1\nFAIL outputs/status.txt: changed, block 1\n";
+    let other = (1, other.to_string());
+    // The project has the files of certificate 3.
+    assert_eq!(verify_certificate(&project, &anchor, "3"), rejected);
+    assert_eq!(verify_certificate(&project, &anchor, "2"), other);
+    // The files of certificate 2 come back.
+    submit("00\n");
+    fs::write(project.join("outputs/status.txt"), "00\n").unwrap();
+    assert_eq!(verify_certificate(&project, &anchor, "2"), accepted);
+    assert_eq!(verify_certificate(&project, &anchor, "3"), other);
+    assert_eq!(fs::read_to_string(project.join("runs.log")).unwrap(), runs);
+    assert!(!anchor.join("new").exists() && !anchor.join("seals/4").exists());
+}
+
+/// `verify --certificate` with the flag `--key` (SPEC.md, decision 8): `ssh-keygen` asks for
+/// the passphrase, and the key file gives the expected fingerprint. With the key file of the
+/// owner, the outcome line comes as with no key file. The key file of a different key gives
+/// the FAIL line of the key, and no line of an outcome.
+#[test]
+fn verify_with_a_certificate_and_a_key_file_examines_the_key_first() {
+    let (project, anchor) = judge_project("verify_certificate_key", "echo \"score 1\"", "");
+    assert_eq!(validate(&project, &anchor).0, 0);
+    let owner_file = owner_key(&anchor);
+    let owner = real_fingerprint(&owner_file.with_extension("pub"));
+    let second_file = make_key(&anchor.with_file_name("."), "second", "ed25519");
+    let second = real_fingerprint(&second_file.with_extension("pub"));
+    let with_key = |key: &Path| {
+        let (anchor, key) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+        let flags = ["--anchor", anchor, "--key", key, "--certificate", "2"];
+        run(&project, &[&["verify"][..], &flags].concat())
+    };
+    let good = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    assert_eq!(with_key(&owner_file), good);
+    let fail =
+        format!("FAIL key of the anchor: expected the fingerprint {second}, found {owner}\n");
+    assert_eq!(with_key(&second_file), (1, fail));
+}
+
+/// The line of `verify --certificate` when a folder of the certificate is not there, or a
+/// thing in it is not plain. `what` is the cause.
+fn not_plain(number: u64, what: &str) -> (i32, String) {
+    let line = format!(
+        "ERROR zerotrust gives no outcome for certificate {number}: {what}. Each thing in the folders of the submission and of the outputs must be plain: a folder, or a file with one name, on the file system of the project. Repair the folder, or run `validate` again.\n"
+    );
+    (2, line)
+}
+
+/// In the folders of the submission and of the outputs, each thing must be plain (SPEC.md,
+/// "Submission"). `verify --certificate` examines that after the bytes agree, as `validate`
+/// does. Here a file of the outputs or of the submission gets a second name, in a folder that
+/// the certificate does not have: the bytes are the same, and zerotrust gives ERROR and no
+/// outcome. With the second name away, the outcome comes back. The certificate of a
+/// validation that is not complete has the submission only: a second name for a file of the
+/// outputs changes nothing for it.
+#[cfg(unix)]
+#[test]
+fn a_second_name_for_a_file_of_a_certificate_gives_error() {
+    for (name, evaluate, outcome, status) in [
+        ("accepted", "echo \"score 1\"", "ACCEPTED", 0),
+        ("incomplete", "echo \"score 1\"\nexit 3", "INCOMPLETE", 11),
+    ] {
+        let name = format!("verify_certificate_names_{name}");
+        let (project, anchor) = judge_project(&name, evaluate, "");
+        assert_eq!(validate(&project, &anchor).0, status, "{name}");
+        let good = (status, outcome_line(&anchor, outcome, 2, 1));
+        assert_eq!(verify_certificate(&project, &anchor, "2"), good, "{name}");
+        let second = project.join("second");
+        for file in ["outputs/answer.txt", "candidate/solve.txt"] {
+            fs::hard_link(project.join(file), &second).unwrap();
+            let expected = match (outcome, file) {
+                ("INCOMPLETE", "outputs/answer.txt") => good.clone(),
+                _ => not_plain(2, &format!("`{file}` has 2 names")),
+            };
+            let result = verify_certificate(&project, &anchor, "2");
+            assert_eq!(result, expected, "{name}, {file}");
+            fs::remove_file(&second).unwrap();
+            assert_eq!(verify_certificate(&project, &anchor, "2"), good, "{name}");
+        }
+    }
+}
+
+/// Each folder of a certificate must be there. A manifest has files only: thus a deleted
+/// folder that had no file is no difference of the bytes. Here `execute` writes no file, and
+/// the evaluation accepts that. Then the folder of the outputs goes away: zerotrust gives
+/// ERROR and no outcome. With the folder back, the outcome comes back.
+#[test]
+fn an_absent_folder_of_a_certificate_gives_error() {
+    let scripts = ["", "echo \"score 1\"", ""];
+    let (project, anchor) = scripts_project("verify_certificate_no_folder", [5, 3, 100], scripts);
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(entry(&anchor, 2, "work"), work_manifest(false));
+    let good = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    assert_eq!(verify_certificate(&project, &anchor, "2"), good);
+    fs::remove_dir(project.join("outputs")).unwrap();
+    let (status, output) = verify_certificate(&project, &anchor, "2");
+    assert_eq!(status, 2, "{output}");
+    let start =
+        "ERROR zerotrust gives no outcome for certificate 2: cannot read a thing in `outputs`: ";
+    assert!(output.starts_with(start), "{output}");
+    assert!(
+        output.ends_with("Repair the folder, or run `validate` again.\n"),
+        "{output}"
+    );
+    assert_eq!(output.lines().count(), 1, "{output}");
+    fs::create_dir(project.join("outputs")).unwrap();
+    assert_eq!(verify_certificate(&project, &anchor, "2"), good);
+}
