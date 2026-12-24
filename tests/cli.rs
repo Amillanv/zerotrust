@@ -5872,12 +5872,13 @@ fn a_number_that_is_not_a_certificate_of_the_anchor_gives_error() {
 /// certificates of seal 1, with a different submission, different outputs, and a different
 /// outcome: certificate 2 with `ACCEPTED`, and certificate 3 with `REJECTED`. The project has
 /// the files of one of them: that one gives its outcome, and the other one gives FAIL.
+/// `evaluate` reads the outputs only, and not the submission (SPEC.md, "Limits").
 /// `verify --certificate` runs no command of the policy: here each of the three commands adds
 /// one line to a file at each run, and that file gets no line.
 #[test]
 fn each_certificate_gives_its_own_outcome_for_its_own_files() {
     let execute = "echo execute >> runs.log\n/bin/cp candidate/status.txt outputs/status.txt";
-    let evaluate = "echo evaluate >> runs.log\nread status < candidate/status.txt\n\
+    let evaluate = "echo evaluate >> runs.log\nread status < outputs/status.txt\n\
         echo \"score 1\"\nexit $status";
     let scripts = [execute, evaluate, "echo stop >> runs.log"];
     let (project, anchor) = scripts_project("verify_certificate_own", [5, 3, 100], scripts);
@@ -5907,4 +5908,99 @@ fn each_certificate_gives_its_own_outcome_for_its_own_files() {
     assert_eq!(verify_certificate(&project, &anchor, "3"), other);
     assert_eq!(fs::read_to_string(project.join("runs.log")).unwrap(), runs);
     assert!(!anchor.join("new").exists() && !anchor.join("seals/4").exists());
+}
+
+/// `verify --certificate` with the flag `--key` (SPEC.md, decision 8): `ssh-keygen` asks for
+/// the passphrase, and the key file gives the expected fingerprint. With the key file of the
+/// owner, the outcome line comes as with no key file. The key file of a different key gives
+/// the FAIL line of the key, and no line of an outcome.
+#[test]
+fn verify_with_a_certificate_and_a_key_file_examines_the_key_first() {
+    let (project, anchor) = judge_project("verify_certificate_key", "echo \"score 1\"", "");
+    assert_eq!(validate(&project, &anchor).0, 0);
+    let owner_file = owner_key(&anchor);
+    let owner = real_fingerprint(&owner_file.with_extension("pub"));
+    let second_file = make_key(&anchor.with_file_name("."), "second", "ed25519");
+    let second = real_fingerprint(&second_file.with_extension("pub"));
+    let with_key = |key: &Path| {
+        let (anchor, key) = (anchor.to_str().unwrap(), key.to_str().unwrap());
+        let flags = ["--anchor", anchor, "--key", key, "--certificate", "2"];
+        run(&project, &[&["verify"][..], &flags].concat())
+    };
+    let good = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    assert_eq!(with_key(&owner_file), good);
+    let fail =
+        format!("FAIL key of the anchor: expected the fingerprint {second}, found {owner}\n");
+    assert_eq!(with_key(&second_file), (1, fail));
+}
+
+/// The line of `verify --certificate` when a folder of the certificate is not there, or a
+/// thing in it is not plain. `what` is the cause.
+fn not_plain(number: u64, what: &str) -> (i32, String) {
+    let line = format!(
+        "ERROR zerotrust gives no outcome for certificate {number}: {what}. Each thing in the folders of the submission and of the outputs must be plain: a folder, or a file with one name, on the file system of the project. Repair the folder, or run `validate` again.\n"
+    );
+    (2, line)
+}
+
+/// In the folders of the submission and of the outputs, each thing must be plain (SPEC.md,
+/// "Submission"). `verify --certificate` examines that after the bytes agree, as `validate`
+/// does. Here a file of the outputs or of the submission gets a second name, in a folder that
+/// the certificate does not have: the bytes are the same, and zerotrust gives ERROR and no
+/// outcome. With the second name away, the outcome comes back. The certificate of a
+/// validation that is not complete has the submission only: a second name for a file of the
+/// outputs changes nothing for it.
+#[cfg(unix)]
+#[test]
+fn a_second_name_for_a_file_of_a_certificate_gives_error() {
+    for (name, evaluate, outcome, status) in [
+        ("accepted", "echo \"score 1\"", "ACCEPTED", 0),
+        ("incomplete", "echo \"score 1\"\nexit 3", "INCOMPLETE", 11),
+    ] {
+        let name = format!("verify_certificate_names_{name}");
+        let (project, anchor) = judge_project(&name, evaluate, "");
+        assert_eq!(validate(&project, &anchor).0, status, "{name}");
+        let good = (status, outcome_line(&anchor, outcome, 2, 1));
+        assert_eq!(verify_certificate(&project, &anchor, "2"), good, "{name}");
+        let second = project.join("second");
+        for file in ["outputs/answer.txt", "candidate/solve.txt"] {
+            fs::hard_link(project.join(file), &second).unwrap();
+            let expected = match (outcome, file) {
+                ("INCOMPLETE", "outputs/answer.txt") => good.clone(),
+                _ => not_plain(2, &format!("`{file}` has 2 names")),
+            };
+            let result = verify_certificate(&project, &anchor, "2");
+            assert_eq!(result, expected, "{name}, {file}");
+            fs::remove_file(&second).unwrap();
+            assert_eq!(verify_certificate(&project, &anchor, "2"), good, "{name}");
+        }
+    }
+}
+
+/// Each folder of a certificate must be there. A manifest has files only: thus a deleted
+/// folder that had no file is no difference of the bytes. Here `execute` writes no file, and
+/// the evaluation accepts that. Then the folder of the outputs goes away: zerotrust gives
+/// ERROR and no outcome. With the folder back, the outcome comes back.
+#[test]
+fn an_absent_folder_of_a_certificate_gives_error() {
+    let scripts = ["", "echo \"score 1\"", ""];
+    let (project, anchor) = scripts_project("verify_certificate_no_folder", [5, 3, 100], scripts);
+    let (status, output) = validate(&project, &anchor);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(entry(&anchor, 2, "work"), work_manifest(false));
+    let good = (0, outcome_line(&anchor, "ACCEPTED", 2, 1));
+    assert_eq!(verify_certificate(&project, &anchor, "2"), good);
+    fs::remove_dir(project.join("outputs")).unwrap();
+    let (status, output) = verify_certificate(&project, &anchor, "2");
+    assert_eq!(status, 2, "{output}");
+    let start =
+        "ERROR zerotrust gives no outcome for certificate 2: cannot read a thing in `outputs`: ";
+    assert!(output.starts_with(start), "{output}");
+    assert!(
+        output.ends_with("Repair the folder, or run `validate` again.\n"),
+        "{output}"
+    );
+    assert_eq!(output.lines().count(), 1, "{output}");
+    fs::create_dir(project.join("outputs")).unwrap();
+    assert_eq!(verify_certificate(&project, &anchor, "2"), good);
 }

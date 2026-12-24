@@ -543,8 +543,9 @@ fn verify(
 /// Gives the outcome of one certificate, after `verify` did its work (SPEC.md, the row of
 /// Stage 3). The certificate must be good, and it must name the newest seal: a new seal takes
 /// back each judgment before it. The submission must have the bytes that the certificate
-/// has, and the outputs of a judgment also. Then one line gives the outcome, as the last line
-/// of `validate` does. zerotrust runs no command of the policy here.
+/// has, and the outputs of a judgment also. Each thing in these folders must be plain. Then
+/// one line gives the outcome, as the last line of `validate` does. zerotrust runs no command
+/// of the policy here.
 fn outcome(
     anchor: &Path,
     entry: u64,
@@ -580,6 +581,18 @@ fn outcome(
     };
     if !files_agree(&work, folders, "FAIL")? {
         return Ok(ExitCode::from(FAIL));
+    }
+    // The bytes agree. Each folder must be there also, and each thing in it must be plain, as
+    // at the validation (SPEC.md, "Submission"): a file with a second name can change through
+    // that name. The comparison comes first: a file that differs gets its FAIL line.
+    let project = fs::metadata(".").map_err(|e| format!("cannot read the project folder: {e}."))?;
+    for folder in folders {
+        let all = (u64::MAX, u64::MAX);
+        manifest::plain(folder.trim_end_matches('/'), project.dev(), all).map_err(|what| {
+            format!(
+                "zerotrust gives no outcome for certificate {entry}: {what}. Each thing in the folders of the submission and of the outputs must be plain: a folder, or a file with one name, on the file system of the project. Repair the folder, or run `validate` again."
+            )
+        })?;
     }
     let fingerprint = seal::fingerprint(key);
     line(&format!(
