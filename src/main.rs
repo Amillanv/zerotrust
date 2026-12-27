@@ -89,7 +89,8 @@ fn command() -> Result<ExitCode, String> {
         ("verify", Some((anchor, key, fingerprint, lowest, certificate))) => verify(anchor, key, fingerprint, lowest, certificate),
         ("validate", Some((anchor, Some(key), None, None, None))) => validate(anchor, key),
         ("validate", Some((_, None, None, None, None))) => Err("`validate` needs `--key <key file>`: the owner signs each certificate.".into()),
-        _ => Err("Use: zerotrust <init | seal | verify | validate | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>] [--certificate <number>]. See SPEC.md.".into()),
+        ("audit", Some((anchor, None, None, None, None))) => audit(anchor),
+        _ => Err("Use: zerotrust <init | seal | verify | validate | audit | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>] [--certificate <number>]. See SPEC.md.".into()),
     }
 }
 
@@ -407,12 +408,26 @@ fn named(
     key: &[u8],
     text: Vec<u8>,
 ) -> Result<Option<Certificate>, String> {
-    let read = |entry: u64, name: &str| anchor::read(anchor, entry, name);
-    let (signature, before) = (read(number, "seal")?, read(number - 1, "seal")?);
-    let (work, measurement) = (read(number, "work")?, read(number, "measurement")?);
+    let read = |entry: u64| anchor::read(anchor, entry, "seal");
+    let (signature, before) = (read(number)?, read(number - 1)?);
+    certified(anchor, number, key, text, (&signature, &before))
+}
+
+/// Does the work of `named`. `seals` has the file `seal` of this number, and of the number
+/// before it: `audit` has the two from its own reads, and it reads each file one time.
+fn certified(
+    anchor: &Path,
+    number: u64,
+    key: &[u8],
+    text: Vec<u8>,
+    seals: (&[u8], &[u8]),
+) -> Result<Option<Certificate>, String> {
+    let (signature, before) = seals;
+    let read = |name: &str| anchor::read(anchor, number, name);
+    let (work, measurement) = (read("work")?, read("measurement")?);
     // zerotrust reads the text only if the signature is good for its bytes.
     let text = String::from_utf8(text).ok();
-    let text = text.filter(|text| seal::is_good(&signature, key, text));
+    let text = text.filter(|text| seal::is_good(signature, key, text));
     Ok(text.as_deref().and_then(|text| {
         // Only the number of the seal and the outcome come from the text. zerotrust makes the
         // text again from them, from the files, and from the place of the certificate: a text
@@ -428,7 +443,7 @@ fn named(
         let known =
             judged || (cause.is_some_and(|cause| !cause.is_empty()) && measurement.is_empty());
         let manifest = std::str::from_utf8(&work).ok()?;
-        let again = seal::certificate((number, named), &work, &measurement, outcome, &before);
+        let again = seal::certificate((number, named), &work, &measurement, outcome, before);
         let good = known && manifest::is_manifest(manifest) && named < number && again == text;
         good.then(|| (named, outcome.to_string(), manifest.to_string()))
     }))
@@ -601,6 +616,105 @@ fn outcome(
     Ok(ExitCode::from(status))
 }
 
+/// Examines each seal and each certificate of the anchor, from the number 1 to the newest
+/// number, and shows one line for each (SPEC.md, the row of Stage 3). A good one shows the
+/// fingerprint of the key of the anchor, and the line of a certificate shows its outcome. It
+/// does not start with the word of an outcome: `audit` does not compare a file of the
+/// project, and thus it gives no judgment. One that is not good gets a FAIL line, and one that
+/// zerotrust cannot examine gets an ERROR line: `audit` goes on to the next number. It does
+/// not find that the newest numbers are absent (SPEC.md, "Limits"): the last line shows the
+/// newest number that it examined.
+fn audit(flag: Option<&str>) -> Result<ExitCode, String> {
+    let anchor = anchor::find(flag)?;
+    let newest = anchor::newest(&anchor)?;
+    if newest == 0 {
+        return Err("the anchor has no seal. Run `zerotrust seal` first.".into());
+    }
+    let key = anchor_key(&anchor)?;
+    let fingerprint = seal::fingerprint(&key);
+    // `seal` is the newest seal before a number. `before` is the file `seal` of the number
+    // before, if zerotrust read it: each number signs its hash, and `audit` reads each file
+    // one time. `worst` is the status: an ERROR line is worse than a FAIL line.
+    let (mut seal, mut before, mut worst) = (0, None, 0);
+    for number in 1..=newest {
+        let signature = anchor::read(&anchor, number, "seal");
+        let seals = (signature.as_deref(), before.as_deref());
+        match examine(&anchor, number, &key, seals, &mut seal) {
+            Ok(Ok(text)) => line(&format!("{text} {fingerprint}")),
+            Ok(Err(text)) => {
+                line(&format!("FAIL {text}"));
+                worst = worst.max(FAIL);
+            }
+            Err(text) => {
+                line(&format!("ERROR {text}"));
+                worst = ERROR;
+            }
+        }
+        before = signature.ok();
+    }
+    if worst > 0 {
+        return Ok(ExitCode::from(worst));
+    }
+    line(&format!(
+        "PASS anchor: each number from 1 to {newest} is good"
+    ));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Examines one number for `audit`. Gives the line of a good seal or certificate, or the text
+/// of its FAIL line. An error is for a number that zerotrust cannot examine. The signature
+/// must be good for the key of the anchor, with the number and the hash of the seal file
+/// before it. A certificate must name the newest seal before it: `validate` gives a
+/// certificate no other one. `seals` has the file `seal` of this number as zerotrust read it,
+/// and of the number before it.
+fn examine(
+    anchor: &Path,
+    number: u64,
+    key: &[u8],
+    seals: (Result<&[u8], &String>, Option<&[u8]>),
+    seal: &mut u64,
+) -> Result<Result<String, String>, String> {
+    let text = anchor::certificate(anchor, number)?;
+    // A number with no file `certificate` is a seal, also if zerotrust cannot read it.
+    let what = match text {
+        Some(_) => "certificate",
+        None => {
+            *seal = number;
+            "seal"
+        }
+    };
+    let (signature, before) = (seals.0.map_err(String::clone)?, seals.1);
+    if number > 1 && before.is_none() {
+        return Err(format!(
+            "zerotrust did not examine {what} {number}: it did not read `seals/{}/seal`, and {what} {number} signs the hash of that file. Get the anchor back from a copy.",
+            number - 1
+        ));
+    }
+    let fail = |why: &str| Ok(Err(format!("{what} {number}: {why}")));
+    let Some(text) = text else {
+        let policy = anchor::read(anchor, number, "policy")?;
+        let manifest = anchor::read(anchor, number, "manifest")?;
+        let signed = seal::text(number, &policy, &manifest, before);
+        return match seal::is_good(signature, key, &signed) {
+            true => Ok(Ok(format!("seal {number}"))),
+            false => fail(NOT_GOOD),
+        };
+    };
+    let (Some(before), true) = (before, *seal > 0) else {
+        return fail("the anchor has no seal before it");
+    };
+    match certified(anchor, number, key, text, (signature, before))? {
+        None => fail(NOT_GOOD),
+        Some((named, ..)) if named != *seal => fail(&format!(
+            "it names seal {named}, but the seal before it is seal {seal}"
+        )),
+        Some((_, outcome, _)) => {
+            let word = word_of(&outcome).0;
+            Ok(Ok(format!("certificate {number} seal {seal} {word}")))
+        }
+    }
+}
+
 /// The word and the exit status of an outcome (SPEC.md, "Outcome").
 fn word_of(outcome: &str) -> (&'static str, u8) {
     match outcome {
@@ -610,11 +724,12 @@ fn word_of(outcome: &str) -> (&'static str, u8) {
     }
 }
 
+/// The cause in the FAIL line for a seal or a certificate with a signature that is not good.
+const NOT_GOOD: &str = "the signature is not good for the key of the anchor";
+
 /// Prints the FAIL line for a seal or a certificate with a signature that is not good.
 fn bad_signature(what: &str, number: u64) -> Result<ExitCode, String> {
-    line(&format!(
-        "FAIL {what} {number}: the signature is not good for the key of the anchor"
-    ));
+    line(&format!("FAIL {what} {number}: {NOT_GOOD}"));
     Ok(ExitCode::from(FAIL))
 }
 

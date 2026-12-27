@@ -639,7 +639,7 @@ fn an_anchor_with_a_gap_or_with_an_entry_that_is_not_a_seal_gives_error() {
     let (status, output) = seal(&project, &anchor);
     assert_eq!(status, 2);
     assert!(
-        output.starts_with("ERROR ") && output.contains("seal 2 is absent"),
+        output.starts_with("ERROR ") && output.contains("number 2 is absent"),
         "{output}"
     );
     // A `seal` that fails takes its folder `new` away.
@@ -6003,4 +6003,296 @@ fn an_absent_folder_of_a_certificate_gives_error() {
     assert_eq!(output.lines().count(), 1, "{output}");
     fs::create_dir(project.join("outputs")).unwrap();
     assert_eq!(verify_certificate(&project, &anchor, "2"), good);
+}
+
+/// Runs `audit` with the anchor as a flag.
+fn audit(project: &Path, anchor: &Path) -> (i32, String) {
+    run(project, &["audit", "--anchor", anchor.to_str().unwrap()])
+}
+
+/// The line of `audit` for a seal or a certificate that is not good.
+fn bad_entry(what: &str, number: usize) -> String {
+    format!("FAIL {what} {number}: the signature is not good for the key of the anchor")
+}
+
+/// The last line of `audit` for an anchor in which each number is good.
+fn audit_pass(newest: u64) -> String {
+    format!("PASS anchor: each number from 1 to {newest} is good\n")
+}
+
+/// `audit` examines each seal and each certificate of the anchor, and shows one line for
+/// each (SPEC.md, the row of Stage 3): the number, the fingerprint of the key that made it,
+/// and for a certificate the number of its seal and its outcome. No such line starts with
+/// the word of an outcome: only `validate` and `verify --certificate` give a judgment. A
+/// last line with `PASS` says that each number is good. `audit` runs no command of the
+/// policy: here each of the three commands adds one line to a file at each run, and that
+/// file gets no line. `audit` takes no lock, and adds nothing to the anchor. It reads no file
+/// of the project: here it gives the same lines in an empty folder.
+#[test]
+fn audit_shows_one_line_for_each_seal_and_each_certificate() {
+    let execute = "echo execute >> runs.log\n/bin/cp candidate/status.txt outputs/status.txt";
+    let evaluate = "echo evaluate >> runs.log\nread status < outputs/status.txt\n\
+        echo \"score 1\"\nexit $status";
+    let scripts = [execute, evaluate, "echo stop >> runs.log"];
+    let (project, anchor) = scripts_project("audit_lines", [5, 3, 100], scripts);
+    let judge = |status: i32, expected: i32| {
+        let _ = fs::remove_dir_all(project.join("outputs"));
+        fs::write(project.join("candidate/status.txt"), format!("{status}\n")).unwrap();
+        let (status, output) = validate(&project, &anchor);
+        assert_eq!(status, expected, "{output}");
+    };
+    let key = real_fingerprint(&anchor.join("key.pub"));
+    assert_eq!(
+        audit(&project, &anchor),
+        (0, format!("seal 1 {key}\n{}", audit_pass(1)))
+    );
+    judge(0, 0);
+    judge(10, 10);
+    judge(3, 11);
+    assert_eq!(seal(&project, &anchor).0, 0);
+    judge(0, 0);
+    let runs = fs::read_to_string(project.join("runs.log")).unwrap();
+    assert_eq!(runs.lines().count(), 20, "{runs}");
+    let expected = format!(
+        "seal 1 {key}\ncertificate 2 seal 1 ACCEPTED {key}\ncertificate 3 seal 1 REJECTED {key}\n\
+        certificate 4 seal 1 INCOMPLETE {key}\nseal 5 {key}\ncertificate 6 seal 5 ACCEPTED {key}\n{}",
+        audit_pass(6)
+    );
+    assert_eq!(audit(&project, &anchor), (0, expected.clone()));
+    assert_eq!(fs::read_to_string(project.join("runs.log")).unwrap(), runs);
+    assert!(!anchor.join("new").exists() && !anchor.join("seals/7").exists());
+    let empty = anchor.with_file_name("empty");
+    fs::create_dir(&empty).unwrap();
+    assert_eq!(audit(&empty, &anchor), (0, expected));
+}
+
+/// `audit` finds a seal or a certificate that changed (SPEC.md, the row of Stage 3). Here the
+/// anchor has seal 1, the certificates 2 and 3, seal 4, and certificate 5. One bit changes in
+/// one file: each file of each number, one at a time. The line of that number is a FAIL line,
+/// and the status is 1. Each number signs the hash of the file `seal` before it: with a
+/// change of that file, the number after it is not good also. Each other line stays, and no
+/// line says `PASS`.
+#[test]
+fn audit_finds_a_changed_byte_in_each_file_of_a_seal_or_a_certificate() {
+    let (project, anchor) = judge_project("audit_changed", "echo \"score 1\"", "");
+    for number in 2..=5 {
+        let _ = fs::remove_dir_all(project.join("outputs"));
+        let result = match number {
+            4 => seal(&project, &anchor),
+            _ => validate(&project, &anchor),
+        };
+        assert_eq!(result.0, 0, "{number}: {}", result.1);
+    }
+    let good = audit(&project, &anchor);
+    assert_eq!(good.0, 0, "{}", good.1);
+    let lines: Vec<&str> = good.1.lines().collect();
+    assert_eq!(lines.len(), 6, "{}", good.1);
+    let kinds = ["seal", "certificate", "certificate", "seal", "certificate"];
+    for (index, kind) in kinds.iter().enumerate() {
+        let number = index + 1;
+        let files: &[&str] = match *kind {
+            "seal" => &["policy", "manifest", "seal"],
+            _ => &["certificate", "work", "measurement", "seal"],
+        };
+        for file in files {
+            let path = anchor.join(format!("seals/{number}/{file}"));
+            let bytes = fs::read(&path).unwrap();
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            fs::write(&path, changed).unwrap();
+            let mut expected: Vec<String> =
+                lines[..5].iter().map(|line| line.to_string()).collect();
+            expected[index] = bad_entry(kind, number);
+            if *file == "seal" && number < 5 {
+                expected[number] = bad_entry(kinds[number], number + 1);
+            }
+            let expected = (1, format!("{}\n", expected.join("\n")));
+            assert_eq!(audit(&project, &anchor), expected, "{number}, {file}");
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+    assert_eq!(audit(&project, &anchor), good);
+}
+
+/// `audit` finds a seal or a certificate that is absent (SPEC.md, the row of Stage 3). An
+/// absent file of a number gives an ERROR line in the place of the line of that number, and
+/// `audit` goes on: each other number gets its line. The status is 2, and no line says
+/// `PASS`: the check is not complete. `audit` reads each file one time. Thus, with no file
+/// `seal` of a number, it cannot examine the number after it, and a second ERROR line says
+/// so. A number with no file `certificate` is a seal for zerotrust: a certificate after it
+/// that names an older seal gives FAIL. A FAIL line and an ERROR line together give the
+/// status 2. An absent number below the newest number gives one ERROR line, which names the
+/// number and not its kind. An anchor with no seal gives ERROR also. `audit` does not find
+/// that the newest numbers are absent (SPEC.md, "Limits"): the `PASS` line shows the newest
+/// number that it examined, and the owner must know the correct number.
+#[test]
+fn audit_gives_error_for_an_absent_number_or_file_but_not_for_an_absent_newest_number() {
+    let (project, anchor) = judge_project("audit_absent", "echo \"score 1\"", "");
+    for _ in 2..=3 {
+        let _ = fs::remove_dir_all(project.join("outputs"));
+        assert_eq!(validate(&project, &anchor).0, 0);
+    }
+    let good = audit(&project, &anchor);
+    assert_eq!(good.0, 0, "{}", good.1);
+    let lines: Vec<&str> = good.1.lines().collect();
+    let not_examined = |number: usize| {
+        format!(
+            "ERROR zerotrust did not examine certificate {number}: it did not read `seals/{}/seal`, and certificate {number} signs the hash of that file. Get the anchor back from a copy.",
+            number - 1
+        )
+    };
+    let older_seal = "FAIL certificate 3: it names seal 1, but the seal before it is seal 2";
+    for (number, file) in [
+        (1, "policy"),
+        (1, "manifest"),
+        (1, "seal"),
+        (2, "certificate"),
+        (2, "work"),
+        (2, "measurement"),
+        (2, "seal"),
+        (3, "work"),
+        (3, "seal"),
+    ] {
+        let path = anchor.join(format!("seals/{number}/{file}"));
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let (status, output) = audit(&project, &anchor);
+        assert_eq!(status, 2, "{number}, {file}: {output}");
+        let found: Vec<&str> = output.lines().collect();
+        assert_eq!(found.len(), 3, "{number}, {file}: {output}");
+        let end = format!("`seals/{number}` of the anchor is not complete.");
+        for (index, line) in found.iter().enumerate() {
+            let after = index == number;
+            if index + 1 == number {
+                assert!(
+                    line.starts_with("ERROR cannot read `") && line.ends_with(&end),
+                    "{number}, {file}: {output}"
+                );
+            } else if after && file == "seal" {
+                assert_eq!(*line, not_examined(index + 1), "{number}, {file}");
+            } else if after && file == "certificate" {
+                assert_eq!(*line, older_seal, "{number}, {file}");
+            } else {
+                assert_eq!(*line, lines[index], "{number}, {file}");
+            }
+        }
+        fs::write(&path, bytes).unwrap();
+    }
+    assert_eq!(audit(&project, &anchor), good);
+    // An ERROR line for seal 1, and a FAIL line for certificate 3.
+    let (policy, work) = (anchor.join("seals/1/policy"), anchor.join("seals/3/work"));
+    let (policy_bytes, work_bytes) = (fs::read(&policy).unwrap(), fs::read(&work).unwrap());
+    fs::remove_file(&policy).unwrap();
+    fs::write(&work, [&work_bytes[..], b"x"].concat()).unwrap();
+    let (status, output) = audit(&project, &anchor);
+    assert_eq!(status, 2, "{output}");
+    let found: Vec<&str> = output.lines().collect();
+    assert_eq!(found.len(), 3, "{output}");
+    assert!(found[0].starts_with("ERROR cannot read `"), "{output}");
+    assert_eq!(found[1..], [lines[1], &bad_entry("certificate", 3)]);
+    fs::write(&policy, policy_bytes).unwrap();
+    fs::write(&work, work_bytes).unwrap();
+    assert_eq!(audit(&project, &anchor), good);
+    let aside = anchor.with_file_name("aside");
+    fs::rename(anchor.join("seals/2"), &aside).unwrap();
+    let error = "ERROR number 2 is absent from the anchor, but number 3 is there. A seal or a certificate was deleted. Get the anchor back from a copy.\n";
+    assert_eq!(audit(&project, &anchor), (2, error.to_string()));
+    fs::rename(&aside, anchor.join("seals/2")).unwrap();
+    assert_eq!(audit(&project, &anchor), good);
+    fs::rename(anchor.join("seals/3"), &aside).unwrap();
+    let older = format!("{}\n{}\n{}", lines[0], lines[1], audit_pass(2));
+    assert_eq!(audit(&project, &anchor), (0, older));
+    let (project, anchor) = iris_project("audit_no_seal");
+    let error = "ERROR the anchor has no seal. Run `zerotrust seal` first.\n";
+    assert_eq!(audit(&project, &anchor), (2, error.to_string()));
+}
+
+/// A certificate must name the newest seal before it: `validate` makes no other one. Here
+/// the anchor has the seals 1 and 2, and a certificate 3 that the test made by hand, with the
+/// signature of the owner. A certificate 3 that names seal 1 gives FAIL, and the line names
+/// the two seals: the signature is good, and the line does not say that it is not. A
+/// certificate 3 that names seal 2 is good. The policy of these seals has no section
+/// `validate`: `audit` reads no policy as text.
+#[test]
+fn audit_gives_fail_for_a_certificate_that_does_not_name_the_seal_before_it() {
+    for (name, named) in [("old", 1), ("newest", 2)] {
+        let (project, anchor) = sealed_iris_project(&format!("audit_names_{name}"));
+        assert_eq!(seal(&project, &anchor).0, 0);
+        let lines = lines_by_hand(&anchor, 3, named, "ACCEPTED");
+        let text = format!("{}\n", lines.join("\n"));
+        certificate_by_hand(&anchor, 3, &text, [NO_FILES, ""]);
+        let key = real_fingerprint(&anchor.join("key.pub"));
+        let seals = format!("seal 1 {key}\nseal 2 {key}\n");
+        let expected = match named {
+            1 => (
+                1,
+                format!(
+                    "{seals}FAIL certificate 3: it names seal 1, but the seal before it is seal 2\n"
+                ),
+            ),
+            _ => (
+                0,
+                format!(
+                    "{seals}certificate 3 seal 2 ACCEPTED {key}\n{}",
+                    audit_pass(3)
+                ),
+            ),
+        };
+        assert_eq!(audit(&project, &anchor), expected, "{name}");
+    }
+}
+
+/// A certificate needs a seal before it. Here the test made the anchor by hand: number 1 is
+/// a certificate with the signature of the owner, and number 2 is such a certificate also.
+/// `audit` gives a FAIL line for each one, and the line names the cause. No line says `PASS`.
+#[test]
+fn audit_gives_fail_for_a_certificate_with_no_seal_before_it() {
+    let (project, anchor) = iris_project("audit_first_certificate");
+    fs::create_dir(anchor.join("seals")).unwrap();
+    let text = |number: u64, before: &str| {
+        format!(
+            "zerotrust certificate 1\nnumber {number}\nseal 1\nwork {NO_FILES_HASH}\nmeasurement {NONE_HASH}\noutcome ACCEPTED\nbefore {before}\n"
+        )
+    };
+    let fail =
+        |number: u64| format!("FAIL certificate {number}: the anchor has no seal before it\n");
+    certificate_by_hand(&anchor, 1, &text(1, NONE_HASH), [NO_FILES, ""]);
+    assert_eq!(audit(&project, &anchor), (1, fail(1)));
+    let before = sha256_of(&anchor.join("seals/1/seal"));
+    certificate_by_hand(&anchor, 2, &text(2, &before), [NO_FILES, ""]);
+    let two = format!("{}{}", fail(1), fail(2));
+    assert_eq!(audit(&project, &anchor), (1, two));
+}
+
+/// `audit` has one flag, `--anchor`, one time at the most. With no flag, the variable gives
+/// the anchor. Each other flag gives the line of the usage, and that line names `audit`.
+#[test]
+fn audit_accepts_only_the_anchor() {
+    let (project, anchor) = sealed_iris_project("audit_flags");
+    let key = real_fingerprint(&anchor.join("key.pub"));
+    let good = (0, format!("seal 1 {key}\n{}", audit_pass(1)));
+    assert_eq!(audit(&project, &anchor), good);
+    assert_eq!(run_with_variable(&project, &["audit"], Some(&anchor)), good);
+    let no_anchor = "ERROR no anchor. Give `--anchor <folder>` or set ZEROTRUST_ANCHOR.\n";
+    assert_eq!(run(&project, &["audit"]), (2, no_anchor.to_string()));
+    let anchor_text = anchor.to_str().unwrap();
+    for more in [
+        &["--anchor", anchor_text][..],
+        &["--key", "owner"],
+        &["--fingerprint", &key],
+        &["--seal-at-least", "1"],
+        &["--certificate", "1"],
+        &["more"],
+    ] {
+        let flags = [&["audit", "--anchor", anchor_text][..], more].concat();
+        let (status, output) = run(&project, &flags);
+        assert_eq!(status, 2, "{flags:?}: {output}");
+        assert!(
+            output.starts_with(
+                "ERROR Use: zerotrust <init | seal | verify | validate | audit | --version>"
+            ),
+            "{flags:?}: {output}"
+        );
+        assert_eq!(output.lines().count(), 1, "{flags:?}: {output}");
+    }
 }
