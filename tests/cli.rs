@@ -2995,7 +2995,15 @@ fn run_at_terminal_with(
     variables: &[(&str, &Path)],
     at_question: &dyn Fn(),
 ) -> (i32, String) {
-    terminal(project, args, answer, variables, at_question, false, None)
+    terminal(
+        project,
+        args,
+        answer,
+        variables,
+        at_question,
+        To::File,
+        None,
+    )
 }
 
 /// The line that zerotrust gets on its input in `streams_at_terminal`.
@@ -3018,7 +3026,7 @@ fn streams_at_terminal(
     );
     fs::write(&input, format!("{INPUT_LINE}\n")).unwrap();
     let streams = Some((input.as_path(), errors.as_path()));
-    let (status, output) = terminal(project, args, answer, variables, &|| (), false, streams);
+    let (status, output) = terminal(project, args, answer, variables, &|| (), To::File, streams);
     (status, output, fs::read_to_string(errors).unwrap())
 }
 
@@ -3027,7 +3035,46 @@ fn streams_at_terminal(
 /// screen. Thus the text shows which of them wrote first.
 #[cfg(unix)]
 fn screen_at_terminal(project: &Path, args: &[&str], answer: &str) -> (i32, String) {
-    terminal(project, args, answer, &[], &|| (), true, None)
+    terminal(project, args, answer, &[], &|| (), To::Screen, None)
+}
+
+/// Where the standard output of zerotrust goes in `terminal`: into a file, to the screen of
+/// the false terminal, or into a pipe that has no reader.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum To {
+    File,
+    Screen,
+    NoReader,
+}
+
+/// The line that zerotrust writes to its error output after a line of its standard output
+/// did not go out.
+#[cfg(unix)]
+const NO_OUTPUT: &str = "ERROR zerotrust could not write a line of its output: the result is not complete. Run it again with an output that stays open.\n";
+
+/// Runs zerotrust at the false terminal with a standard output that has no reader, as with
+/// `zerotrust verify | head -0`. The test types the passphrase if `ssh-keygen` asks for it.
+/// Gives the exit status and the error output of zerotrust.
+#[cfg(unix)]
+fn with_no_reader(project: &Path, args: &[&str]) -> (i32, String) {
+    let (input, errors) = (
+        project.with_file_name("input"),
+        project.with_file_name("errors"),
+    );
+    fs::write(&input, "").unwrap();
+    let streams = Some((input.as_path(), errors.as_path()));
+    let none = &|| ();
+    let (status, _) = terminal(
+        project,
+        args,
+        passphrase(),
+        &[],
+        none,
+        To::NoReader,
+        streams,
+    );
+    (status, fs::read_to_string(errors).unwrap())
 }
 
 /// Does the work of `run_at_terminal_with` and of `screen_at_terminal`.
@@ -3038,7 +3085,7 @@ fn terminal(
     answer: &str,
     variables: &[(&str, &Path)],
     at_question: &dyn Fn(),
-    on_screen: bool,
+    output: To,
     streams: Option<(&Path, &Path)>,
 ) -> (i32, String) {
     use std::io::Write;
@@ -3057,9 +3104,22 @@ fn terminal(
     let program = [env!("CARGO_BIN_EXE_zerotrust")];
     let words: Vec<String> = program.iter().chain(args).map(|word| quote(word)).collect();
     let (out_text, status_text) = (out.to_str().unwrap(), status.to_str().unwrap());
-    let to = match on_screen {
-        true => String::new(),
-        false => format!(" > {}", quote(out_text)),
+    // For `NoReader`, the shell opens a pipe with a name for the two directions, opens it
+    // again to write, and closes the first one. Thus the pipe has no reader when zerotrust
+    // starts, and each write to it fails.
+    let pipe = files.join(format!("{name}-pipe"));
+    let (first, to) = match output {
+        To::Screen => (String::new(), String::new()),
+        To::File => (String::new(), format!(" > {}", quote(out_text))),
+        To::NoReader => {
+            let _ = fs::remove_file(&pipe);
+            make_pipe(&pipe);
+            let pipe = quote(pipe.to_str().unwrap());
+            (
+                format!("exec 3<>{pipe} 4>{pipe} 3>&-; "),
+                " >&4".to_string(),
+            )
+        }
     };
     // With `streams`, the input of zerotrust is the first file, and its error output goes
     // into the second file.
@@ -3070,7 +3130,11 @@ fn terminal(
         }
         None => to,
     };
-    let line = format!("{}{to}; echo $? > {}", words.join(" "), quote(status_text));
+    let line = format!(
+        "{first}{}{to}; echo $? > {}",
+        words.join(" "),
+        quote(status_text)
+    );
     // The `script` of Linux and the `script` of macOS take their arguments in a different order.
     let mut command = Command::new("/usr/bin/script");
     match cfg!(target_os = "linux") {
@@ -3138,9 +3202,10 @@ fn terminal(
             .unwrap_or_else(|e| panic!("no {}: {e}. Terminal: {screen}", file.display()))
     };
     let status: i32 = read(&status).trim().parse().unwrap();
-    match on_screen {
-        true => (status, screen.clone()),
-        false => (status, read(&out)),
+    match output {
+        To::Screen => (status, screen.clone()),
+        To::File => (status, read(&out)),
+        To::NoReader => (status, String::new()),
     }
 }
 
@@ -6295,4 +6360,84 @@ fn audit_accepts_only_the_anchor() {
         );
         assert_eq!(output.lines().count(), 1, "{flags:?}: {output}");
     }
+}
+
+/// zerotrust does not stop with a panic when its output has no reader, as with `zerotrust
+/// audit | head -3`. A panic is no verdict, and it goes around the cleanup of a command. A
+/// line that did not go out gives the status 2, also for a check that passed: the report is
+/// not complete. One line on the error output says so. Here each place of the program that
+/// writes a line has such an output: a verdict line, the line of the version, the two lines
+/// of `init`, and the last line of `seal`. `init` and the first `seal` did their work before
+/// that line: the policy, the key, and the seal are there.
+#[cfg(unix)]
+#[test]
+fn an_output_with_no_reader_gives_the_status_2_and_no_panic() {
+    let (project, anchor) = sealed_iris_project("no_reader");
+    let anchor_text = anchor.to_str().unwrap();
+    let fail = (2, NO_OUTPUT.to_string());
+    assert_eq!(verify(&project, &anchor).0, 0);
+    for command in ["verify", "audit"] {
+        let result = with_no_reader(&project, &[command, "--anchor", anchor_text]);
+        assert_eq!(result, fail, "{command}");
+    }
+    fs::copy("tests/data/bezdekIris.data", project.join("data/iris.data")).unwrap();
+    assert_eq!(verify(&project, &anchor).0, 1);
+    let result = with_no_reader(&project, &["verify", "--anchor", anchor_text]);
+    assert_eq!(result, fail);
+    assert_eq!(with_no_reader(&project, &["--version"]), fail);
+    let (project, anchor) = iris_project("no_reader_first");
+    let anchor_text = anchor.to_str().unwrap();
+    fs::remove_file(project.join("zerotrust.yaml")).unwrap();
+    assert_eq!(with_no_reader(&project, &["init"]), fail);
+    let text = fs::read_to_string(project.join("zerotrust.yaml")).unwrap();
+    assert!(text.contains("\nversion: 1\nprotected:\n"), "{text}");
+    fs::write(project.join("zerotrust.yaml"), IRIS_POLICY).unwrap();
+    let key = owner_key(&anchor);
+    let (public, key) = (key.with_extension("pub"), key.to_str().unwrap());
+    fs::remove_file(anchor.join("key.pub")).unwrap();
+    let flags = ["init", "--anchor", anchor_text, "--key"];
+    let flags = [&flags[..], &[public.to_str().unwrap()]].concat();
+    assert_eq!(with_no_reader(&project, &flags), fail);
+    assert!(anchor.join("key.pub").exists());
+    let flags = ["seal", "--anchor", anchor_text, "--key", key];
+    assert_eq!(with_no_reader(&project, &flags), fail);
+    assert_eq!(verify(&project, &anchor).0, 0);
+}
+
+/// The passphrase of the owner approves what zerotrust showed. `seal` shows each difference
+/// from the newest seal before `ssh-keygen` asks. Here the lines of that block have no
+/// reader: `seal` asks for no passphrase, adds no seal, and removes its work folder. The test
+/// types the passphrase if a question comes: a seal 2 in the anchor shows that one came.
+#[cfg(unix)]
+#[test]
+fn seal_asks_for_no_passphrase_after_a_line_with_no_reader() {
+    let (project, anchor) = sealed_iris_project("no_reader_seal");
+    fs::copy("tests/data/bezdekIris.data", project.join("data/iris.data")).unwrap();
+    let key = owner_key(&anchor);
+    let flags = ["seal", "--anchor", anchor.to_str().unwrap(), "--key"];
+    let flags = [&flags[..], &[key.to_str().unwrap()]].concat();
+    assert_eq!(with_no_reader(&project, &flags), (2, NO_OUTPUT.to_string()));
+    assert!(!anchor.join("seals/2").exists() && !anchor.join("new").exists());
+    // With a reader, the same command adds seal 2.
+    assert_eq!(seal(&project, &anchor).0, 0);
+    assert!(anchor.join("seals/2").exists());
+}
+
+/// `validate` shows the outcome before `ssh-keygen` asks. Here its lines have no reader.
+/// Each command of the policy runs to its end, and `stop` runs after each one: a line that
+/// did not go out does not go around `stop`. Then `validate` asks for no passphrase, adds
+/// no certificate, and removes its lock: the next `validate` can run.
+#[cfg(unix)]
+#[test]
+fn validate_asks_for_no_passphrase_after_a_line_with_no_reader() {
+    let (project, anchor) = judge_project("no_reader_validate", "echo \"score 1\"", "");
+    let key = owner_key(&anchor);
+    let flags = ["validate", "--anchor", anchor.to_str().unwrap(), "--key"];
+    let flags = [&flags[..], &[key.to_str().unwrap()]].concat();
+    assert_eq!(with_no_reader(&project, &flags), (2, NO_OUTPUT.to_string()));
+    assert_eq!(stops(&project), 3);
+    assert!(!anchor.join("seals/2").exists() && !anchor.join("new").exists());
+    fs::remove_dir_all(project.join("outputs")).unwrap();
+    let expected = judged(ONE_ANSWER, "8 bytes. score 1\\n", "ACCEPTED");
+    assert_eq!(validate(&project, &anchor), (0, expected));
 }

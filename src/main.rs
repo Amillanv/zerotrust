@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The exit status when zerotrust did not finish its work (SPEC.md, "Verdict": ERROR).
@@ -31,10 +32,27 @@ protected:
 ";
 
 fn main() -> ExitCode {
-    command().unwrap_or_else(|message| {
+    let status = command().unwrap_or_else(|message| {
         line(&format!("ERROR {message}"));
         ExitCode::from(ERROR)
-    })
+    });
+    let Err(message) = seen() else { return status };
+    // The verdict is in the lines. Thus the report is not complete, also for a check that
+    // passed. This one line goes to the error output: the standard output has no reader.
+    let _ = writeln!(std::io::stderr(), "ERROR {message}");
+    ExitCode::from(ERROR)
+}
+
+/// Says if a line of the output did not go out: the output has no reader, as with `zerotrust
+/// audit | head -3`, or the disk is full.
+static UNSEEN: AtomicBool = AtomicBool::new(false);
+const NO_OUTPUT: &str = "zerotrust could not write a line of its output: the result is not complete. Run it again with an output that stays open.";
+
+/// The passphrase of the owner approves what zerotrust showed. Thus `seal` and `validate`
+/// stop before `ssh-keygen` asks, if a line did not go out.
+fn seen() -> Result<(), String> {
+    let seen = !UNSEEN.load(Ordering::Relaxed);
+    seen.then_some(()).ok_or(NO_OUTPUT.into())
 }
 
 /// The format characters of Unicode (the category Cf): the first and the last character of
@@ -63,7 +81,12 @@ fn line(text: &str) {
         true => c.escape_default().to_string(),
         false => c.to_string(),
     };
-    println!("{}", text.chars().map(show).collect::<String>());
+    let text: String = text.chars().map(show).collect();
+    // No `println!`: it stops the program with a panic when the line does not go out, and a
+    // panic goes around the lock and the cleanup of a command.
+    if writeln!(std::io::stdout(), "{text}").is_err() {
+        UNSEEN.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Runs the command that the arguments name.
@@ -79,7 +102,7 @@ fn command() -> Result<ExitCode, String> {
     let (name, rest) = args.split_first().unwrap_or((&"", &[]));
     match (*name, flags(rest)) {
         ("--version", _) if rest.is_empty() => {
-            println!("zerotrust {}", env!("CARGO_PKG_VERSION"));
+            line(&format!("zerotrust {}", env!("CARGO_PKG_VERSION")));
             Ok(ExitCode::SUCCESS)
         }
         ("init", Some((None, None, None, None, None))) => init(),
@@ -138,7 +161,9 @@ fn init() -> Result<ExitCode, String> {
     let name = policy::FILE;
     write_new(Path::new(name), FIRST_POLICY)?;
     let next = "zerotrust init --anchor <folder> --key <public key file>";
-    println!("{name} is ready. Name the protected paths in it. The next step is `{next}`.");
+    let ready =
+        format!("{name} is ready. Name the protected paths in it. The next step is `{next}`.");
+    line(&ready);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -155,7 +180,9 @@ fn init_key(flag: Option<&str>, file: &str) -> Result<ExitCode, String> {
     write_new(&anchor.join(anchor::KEY), &seal::key_line(&blob))?;
     let fingerprint = seal::fingerprint(&blob);
     let next = "zerotrust seal --anchor <folder> --key <key file>";
-    println!("key.pub is in the anchor. The next step is `{next}`. Fingerprint: {fingerprint}");
+    let ready =
+        format!("key.pub is in the anchor. The next step is `{next}`. Fingerprint: {fingerprint}");
+    line(&ready);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -256,6 +283,7 @@ fn sign(
         anchor::write(new, name, bytes)?;
     }
     // The text is not a file. Thus `ssh-keygen` signs the bytes that this program made.
+    seen()?;
     let signature = seal::sign(&text, key_file)?;
     let fingerprint = seal::fingerprint(key);
     if !seal::is_good(&signature, key, &text) {
@@ -276,7 +304,9 @@ fn sign(
     anchor::examine(new, &files)?;
     let fail = |e: std::io::Error| format!("cannot write seal {number} into the anchor: {e}.");
     anchor::finish(anchor, new, number).map_err(fail)?;
-    println!("seal {number} is in the anchor. Protected files: {count}. Key: {fingerprint}");
+    let added =
+        format!("seal {number} is in the anchor. Protected files: {count}. Key: {fingerprint}");
+    line(&added);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1089,6 +1119,7 @@ fn judge(
     ));
     let numbers = (next, number);
     let text = seal::certificate(numbers, work.as_bytes(), &measurement, &outcome, &before);
+    seen()?;
     let signature = seal::sign(&text, key_file)?;
     if !seal::is_good(&signature, &key, &text) {
         return Err(format!(
