@@ -1,0 +1,19 @@
+version: 1
+protected:
+  data/: immutable
+  eval/: immutable
+validate:
+  submission: candidate/
+  outputs: outputs/
+  seconds: 60
+  files: 10
+  bytes: 1000000
+  execute:
+    - /bin/sh
+    - eval/execute.sh
+  evaluate:
+    - /bin/sh
+    - eval/evaluate.sh
+  stop:
+    - /bin/sh
+    - eval/stop.sh

@@ -7,7 +7,4 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 target/
-# A local folder to try zerotrust by hand. It is not in the repository.
-# The first `/` means: only the folder in the root, not a folder `examples` in a different place.
-/examples/
 zerotrust-release-plan.md

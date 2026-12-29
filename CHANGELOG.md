@@ -2,6 +2,46 @@
 
 The newest release is first. The tag of a release is `v` and the version, for example `v0.1.0-alpha.1`.
 
+## 0.1.0-alpha.2
+
+It adds Stage 3 of [SPEC.md](SPEC.md): `validate` judges the work of an agent with the evaluation of the owner. No independent person examined the code.
+
+### What it can do
+
+- The policy has a section `validate`: the folders `submission` and `outputs`, the limits `seconds`, `files`, and `bytes`, and the commands `execute`, `evaluate`, and `stop`. `seal` shows each change of it.
+- `validate` examines the protected files before `execute`, after `execute`, and after `evaluate`. It runs `stop` before `execute` and after each command.
+- `validate` starts each command as the seal has it: no shell, an empty environment, no input, and a time limit.
+- The outcome is `ACCEPTED` (status 0), `REJECTED` (status 10), or `INCOMPLETE` (status 11). The owner signs a certificate for each outcome.
+- Before `execute` starts, `validate` adds an attempt to the anchor. Thus the anchor keeps a validation that the owner does not sign, and a validation that does not end.
+- `verify --certificate <number>` first does what `verify` does. Then it gives the outcome of that certificate, if the certificate, the submission, and the outputs still agree.
+- `audit` examines each seal, each certificate, and each attempt of the anchor. It shows each attempt that has no certificate.
+- `--help`, `-h`, and `help` show the usage.
+- [examples/container/](examples/container/) is a project with a box of Docker. It ran on Linux and on macOS.
+- On an Apple M3 Pro, `validate` needs 9.5 seconds for its own work with 8.0 GB of protected data. "Speed" in [README.md](README.md) has the numbers.
+
+### Fixes
+
+- A line that zerotrust cannot write gives the status 2, and no panic: an example is `zerotrust audit | head -3`. `seal` and `validate` then ask for no passphrase.
+- The line for an absent number of the anchor names the number. It does not say that the number was a seal.
+
+### Not compatible
+
+- 0.1.0-alpha.1 gives `ERROR` for an anchor whose newest number is a certificate.
+- A certificate that a build of `main` made before this release is not good: its text has no attempt.
+
+### Known limits
+
+"Limits" in [SPEC.md](SPEC.md) has the full list. The limits of 0.1.0-alpha.1 stay, but `audit` is built now.
+
+- zerotrust makes no box, and it does not examine a box. If the submission can read the labels, the outcome means nothing.
+- A box cannot hide labels that the agent saw before. A copy of them in the submission gets `ACCEPTED`.
+- An attempt has no signature. The owner can delete each attempt after the attempt of the newest certificate, and can start a new anchor.
+- `audit` does not find that the newest seals, certificates, or attempts are absent.
+- `validate` does not find a change that an agent takes back before zerotrust reads the file.
+- A closed output, for example `zerotrust verify >&-`, gives the status of the check and no line.
+- The rule `append_only` and the command `reproduce` are not built.
+- [SECURITY.md](SECURITY.md) names only `verify` in its threat model.
+
 ## 0.1.0-alpha.1
 
 The first release. It has Stage 1 and Stage 2 of [SPEC.md](SPEC.md). No independent person examined the code.

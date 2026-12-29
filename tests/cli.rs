@@ -6727,3 +6727,48 @@ fn help_shows_the_usage_with_the_status_0() {
     assert_eq!(run(&project, &[]), error);
     assert_eq!(run(&project, &["-help"]), error);
 }
+
+/// Copies each file of a folder, and of the folders in it, to a new place.
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for thing in fs::read_dir(from).unwrap() {
+        let thing = thing.unwrap();
+        let (source, target) = (thing.path(), to.join(thing.file_name()));
+        match thing.file_type().unwrap().is_dir() {
+            true => copy_folder(&source, &target),
+            false => drop(fs::copy(&source, &target).unwrap()),
+        }
+    }
+}
+
+/// The folder `examples/container` is a project with a box of Docker, and the README names
+/// it. Its policy must be a policy that this program reads, and each path of that policy
+/// must be in the example: `seal` accepts it, and `verify` gives PASS. Each command of its
+/// section `validate` is a script of the example that the policy protects. This test starts
+/// no command of that section: Docker is not on each computer that runs the tests.
+#[test]
+fn the_container_example_has_a_policy_that_seal_accepts() {
+    let root = folder("container_example");
+    let (project, anchor) = (root.join("project"), root.join("anchor"));
+    copy_folder(Path::new("examples/container"), &project);
+    fs::create_dir(&anchor).unwrap();
+    let key = make_key(&root, "owner", "ed25519");
+    assert_eq!(init_key(&project, &anchor, &key.with_extension("pub")).0, 0);
+    let (status, output) = seal(&project, &anchor);
+    assert_eq!(status, 0, "{output}");
+    let end = format!(
+        "Protected files: 5. Key: {}\n",
+        real_fingerprint(&anchor.join("key.pub"))
+    );
+    assert!(output.ends_with(&end), "{output}");
+    assert_eq!(verify(&project, &anchor).0, 0);
+    let policy = fs::read_to_string(project.join("zerotrust.yaml")).unwrap();
+    for command in ["execute", "evaluate", "stop"] {
+        let script = format!("eval/{command}.sh");
+        let lines = format!("  {command}:\n    - /bin/sh\n    - {script}\n");
+        assert!(policy.contains(&lines), "{command}: {policy}");
+        assert!(project.join(&script).is_file(), "{command}");
+    }
+    assert!(project.join("candidate/run.sh").is_file());
+    assert!(!project.join("outputs").exists());
+}
