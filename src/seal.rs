@@ -87,6 +87,12 @@ pub fn is_fingerprint(text: &str) -> bool {
     body.and_then(decode).is_some_and(|bytes| bytes.len() == 32)
 }
 
+/// Says if a text has the form of a hash that `sha256` gives.
+pub fn is_hash(text: &str) -> bool {
+    let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    text.len() == 64 && text.chars().all(hex)
+}
+
 /// Gives the SHA-256 of bytes as 64 hex characters.
 pub fn sha256(bytes: &[u8]) -> String {
     let mut hex = String::new();
@@ -111,18 +117,31 @@ pub fn text(number: u64, policy: &[u8], manifest: &[u8], before: Option<&[u8]>) 
 /// Gives the text that the owner signs for one certificate (SPEC.md, "Certificate"): the type
 /// and the format version, its number, the number of its seal, the hashes of the files `work`
 /// and `measurement`, the outcome, and the hash of the seal file before it. This text is a
-/// file of the certificate: no other file has the outcome.
+/// file of the certificate: no other file has the outcome. The last line is `attempt`: the
+/// number and the hash of the attempt of that validation.
 pub fn certificate(
     numbers: (u64, u64),
     work: &[u8],
     measurement: &[u8],
     outcome: &str,
     before: &[u8],
+    attempt: &str,
 ) -> String {
     let (number, seal) = numbers;
     let (work, measurement, before) = (sha256(work), sha256(measurement), sha256(before));
     format!(
-        "zerotrust certificate 1\nnumber {number}\nseal {seal}\nwork {work}\nmeasurement {measurement}\noutcome {outcome}\nbefore {before}\n"
+        "zerotrust certificate 1\nnumber {number}\nseal {seal}\nwork {work}\nmeasurement {measurement}\noutcome {outcome}\nbefore {before}\nattempt {attempt}\n"
+    )
+}
+
+/// Gives the text of one attempt (SPEC.md, "Attempt"): the type and the format version, its
+/// number, the number of the seal, the hash of the manifest of the submission, and the hash
+/// of the attempt before it. The first attempt has the word `none` in that place. An attempt
+/// has no signature: the certificate of its validation signs its hash.
+pub fn attempt(numbers: (u64, u64), submission: &str, before: &str) -> String {
+    let (number, seal) = numbers;
+    format!(
+        "zerotrust attempt 1\nnumber {number}\nseal {seal}\nsubmission {submission}\nbefore {before}\n"
     )
 }
 
@@ -331,17 +350,19 @@ mod tests {
         assert_eq!((shown.status.code(), shown.stdout), (Some(0), Vec::new()));
     }
 
-    /// The text of a certificate has seven lines in one order: the type with the format
+    /// The text of a certificate has eight lines in one order: the type with the format
     /// version, the number, the number of the seal, the hash of the file `work`, the hash of
-    /// the measurement, the outcome, and the hash of the seal file before it. The two hashes
-    /// here are from `shasum -a 256`, for `abc` and for no bytes.
+    /// the measurement, the outcome, the hash of the seal file before it, and the number and
+    /// the hash of its attempt. The two hashes here are from `shasum -a 256`, for `abc` and
+    /// for no bytes.
     #[test]
-    fn the_text_of_a_certificate_has_seven_lines_in_one_order() {
+    fn the_text_of_a_certificate_has_eight_lines_in_one_order() {
         let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let none = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let text = certificate((3, 2), b"abc", b"", "INCOMPLETE: a cause", b"abc");
+        let attempt = format!("4 {none}");
+        let text = certificate((3, 2), b"abc", b"", "INCOMPLETE: a cause", b"abc", &attempt);
         let lines = format!(
-            "zerotrust certificate 1\nnumber 3\nseal 2\nwork {abc}\nmeasurement {none}\noutcome INCOMPLETE: a cause\nbefore {abc}\n"
+            "zerotrust certificate 1\nnumber 3\nseal 2\nwork {abc}\nmeasurement {none}\noutcome INCOMPLETE: a cause\nbefore {abc}\nattempt 4 {none}\n"
         );
         assert_eq!(text, lines);
     }
