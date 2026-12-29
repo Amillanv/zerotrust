@@ -224,6 +224,57 @@ pub fn certificate(anchor: &Path, number: u64) -> Result<Option<Vec<u8>>, String
     }
 }
 
+/// Gives the number of the newest attempt, or 0. An attempt is a file `attempts/<number>`
+/// (SPEC.md, "Attempt"). A different thing in that folder is an error.
+pub fn attempts(anchor: &Path) -> Result<u64, String> {
+    let folder = anchor.join("attempts");
+    if is_folder(&folder)?.is_none() {
+        return Ok(0);
+    }
+    let read = |e: std::io::Error| format!("cannot read `{}`: {e}.", folder.display());
+    let mut newest = 0;
+    for entry in fs::read_dir(&folder).map_err(read)? {
+        let entry = entry.map_err(read)?;
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.parse::<u64>().ok());
+        let number = number.filter(|number| Some(number.to_string().as_str()) == name.to_str());
+        match number.filter(|number| *number > 0) {
+            Some(number) if entry.file_type().is_ok_and(|kind| kind.is_file()) => {
+                newest = newest.max(number);
+            }
+            _ => {
+                let fix = "zerotrust did not make it. Move it out of the anchor.";
+                return Err(format!(
+                    "`{}` is not an attempt. {fix}",
+                    entry.path().display()
+                ));
+            }
+        }
+    }
+    Ok(newest)
+}
+
+/// Reads the file of one attempt, or gives `None` if it is absent.
+pub fn attempt(anchor: &Path, number: u64) -> Result<Option<Vec<u8>>, String> {
+    let path = anchor.join(format!("attempts/{number}"));
+    if is_folder(&path)?.is_none() {
+        return Ok(None);
+    }
+    let fail = |e| format!("cannot read `{}`: {e}.", path.display());
+    fs::read(&path).map(Some).map_err(fail)
+}
+
+/// Adds the file of one attempt to the anchor. It replaces no attempt: `write` makes a new
+/// file only.
+pub fn add_attempt(anchor: &Path, number: u64, text: &str) -> Result<(), String> {
+    let folder = anchor.join("attempts");
+    if is_folder(&folder)?.is_none() {
+        let fail = |e| format!("cannot make `{}`: {e}.", folder.display());
+        fs::create_dir(&folder).map_err(fail)?;
+    }
+    write(&folder, &number.to_string(), text.as_bytes())
+}
+
 /// Reads the bytes of one file of a seal or of a certificate. They are not text before the
 /// signature is good.
 pub fn read(anchor: &Path, number: u64, name: &str) -> Result<Vec<u8>, String> {

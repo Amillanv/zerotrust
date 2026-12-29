@@ -101,6 +101,11 @@ fn command() -> Result<ExitCode, String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (name, rest) = args.split_first().unwrap_or((&"", &[]));
     match (*name, flags(rest)) {
+        // As `--version`, the usage is not a check (SPEC.md, the row of Stage 3).
+        ("--help" | "-h" | "help", _) if rest.is_empty() => {
+            line(USAGE);
+            Ok(ExitCode::SUCCESS)
+        }
         ("--version", _) if rest.is_empty() => {
             line(&format!("zerotrust {}", env!("CARGO_PKG_VERSION")));
             Ok(ExitCode::SUCCESS)
@@ -108,14 +113,22 @@ fn command() -> Result<ExitCode, String> {
         ("init", Some((None, None, None, None, None))) => init(),
         ("init", Some((anchor, Some(key), None, None, None))) => init_key(anchor, key),
         ("seal", Some((anchor, Some(key), None, None, None))) => seal(anchor, key),
-        ("seal", Some((_, None, None, None, None))) => Err("`seal` needs `--key <key file>`: the owner signs each seal.".into()),
-        ("verify", Some((anchor, key, fingerprint, lowest, certificate))) => verify(anchor, key, fingerprint, lowest, certificate),
+        ("seal", Some((_, None, None, None, None))) => {
+            Err("`seal` needs `--key <key file>`: the owner signs each seal.".into())
+        }
+        ("verify", Some((anchor, key, fingerprint, lowest, certificate))) => {
+            verify(anchor, key, fingerprint, lowest, certificate)
+        }
         ("validate", Some((anchor, Some(key), None, None, None))) => validate(anchor, key),
-        ("validate", Some((_, None, None, None, None))) => Err("`validate` needs `--key <key file>`: the owner signs each certificate.".into()),
+        ("validate", Some((_, None, None, None, None))) => {
+            Err("`validate` needs `--key <key file>`: the owner signs each certificate.".into())
+        }
         ("audit", Some((anchor, None, None, None, None))) => audit(anchor),
-        _ => Err("Use: zerotrust <init | seal | verify | validate | audit | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>] [--certificate <number>]. See SPEC.md.".into()),
+        _ => Err(USAGE.into()),
     }
 }
+
+const USAGE: &str = "Use: zerotrust <init | seal | verify | validate | audit | --version> [--anchor <folder>] [--key <file>] [--fingerprint <fingerprint>] [--seal-at-least <number>] [--certificate <number>]. See SPEC.md.";
 
 /// The values of the flags `--anchor`, `--key`, `--fingerprint`, `--seal-at-least`, and
 /// `--certificate`.
@@ -422,9 +435,10 @@ fn seal_of(anchor: &Path, number: u64, key: &[u8]) -> Result<Result<u64, u64>, S
     Ok(Ok(seal))
 }
 
-/// What a good certificate says: the number of the seal that it names, its outcome, and its
-/// file `work`, the manifest of the submission and the outputs.
-type Certificate = (u64, String, String);
+/// What a good certificate says: the number of the seal that it names, its outcome, its file
+/// `work` (the manifest of the submission and the outputs), and the number and the hash of
+/// its attempt.
+type Certificate = (u64, String, String, (u64, String));
 
 /// Examines the certificate with this number as zerotrust examines a seal, and gives what it
 /// says. `text` is its file `certificate`: the function that asks reads that file one time,
@@ -465,6 +479,14 @@ fn certified(
         let mut lines = text.lines();
         let named: u64 = lines.nth(2)?.strip_prefix("seal ")?.parse().ok()?;
         let outcome = lines.nth(2)?.strip_prefix("outcome ")?;
+        // The number and the hash of the attempt come from the text also: only `audit` reads
+        // the attempts. The number is in the form that zerotrust writes.
+        let attempt = lines.nth(1)?.strip_prefix("attempt ")?;
+        let (tried, hash) = attempt.split_once(' ')?;
+        let tried = tried
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == tried)?;
         // A judgment has a measurement in its limit: `validate` writes no other one. A
         // validation that is not complete has a cause, and an empty measurement (SPEC.md,
         // "Certificate"). The file `work` is a manifest that this program reads.
@@ -473,9 +495,12 @@ fn certified(
         let known =
             judged || (cause.is_some_and(|cause| !cause.is_empty()) && measurement.is_empty());
         let manifest = std::str::from_utf8(&work).ok()?;
-        let again = seal::certificate((number, named), &work, &measurement, outcome, before);
+        let parts = (&work[..], &measurement[..]);
+        let again = seal::certificate((number, named), parts.0, parts.1, outcome, before, attempt);
         let good = known && manifest::is_manifest(manifest) && named < number && again == text;
-        good.then(|| (named, outcome.to_string(), manifest.to_string()))
+        let good = good && seal::is_hash(hash);
+        let attempt = (tried, hash.to_string());
+        good.then(|| (named, outcome.to_string(), manifest.to_string(), attempt))
     }))
 }
 
@@ -603,7 +628,7 @@ fn outcome(
             "the anchor has no certificate {entry}: that number is a seal, or it is absent. The last line of `validate` shows the number of a certificate."
         ));
     };
-    let Some((named, outcome, work)) = named(anchor, entry, key, text)? else {
+    let Some((named, outcome, work, _)) = named(anchor, entry, key, text)? else {
         return bad_signature("certificate", entry);
     };
     if named != seal {
@@ -662,14 +687,26 @@ fn audit(flag: Option<&str>) -> Result<ExitCode, String> {
     }
     let key = anchor_key(&anchor)?;
     let fingerprint = seal::fingerprint(&key);
-    // `seal` is the newest seal before a number. `before` is the file `seal` of the number
-    // before, if zerotrust read it: each number signs its hash, and `audit` reads each file
-    // one time. `worst` is the status: an ERROR line is worse than a FAIL line.
-    let (mut seal, mut before, mut worst) = (0, None, 0);
+    // Each attempt, from one read: a certificate signs the hash of its attempt.
+    let mut attempts = Vec::new();
+    for number in 1..=anchor::attempts(&anchor)? {
+        attempts.push(anchor::attempt(&anchor, number)?);
+    }
+    let hash = |text: &Option<Vec<u8>>| (text.as_deref().map(seal::sha256), false);
+    let hashes = attempts.iter().map(hash).collect();
+    let mut state = Audit {
+        seal: 0,
+        certificates: 0,
+        attempts: hashes,
+    };
+    // `before` is the file `seal` of the number before, if zerotrust read it: each number
+    // signs its hash, and `audit` reads each file one time. `worst` is the status: an ERROR
+    // line is worse than a FAIL line.
+    let (mut before, mut worst) = (None, 0);
     for number in 1..=newest {
         let signature = anchor::read(&anchor, number, "seal");
         let seals = (signature.as_deref(), before.as_deref());
-        match examine(&anchor, number, &key, seals, &mut seal) {
+        match examine(&anchor, number, &key, seals, &mut state) {
             Ok(Ok(text)) => line(&format!("{text} {fingerprint}")),
             Ok(Err(text)) => {
                 line(&format!("FAIL {text}"));
@@ -682,13 +719,88 @@ fn audit(flag: Option<&str>) -> Result<ExitCode, String> {
         }
         before = signature.ok();
     }
+    // Then the attempts: one that is absent or changed, and one that no good certificate has.
+    for (index, (text, (hash, has))) in attempts.iter().zip(&state.attempts).enumerate() {
+        let earlier = index
+            .checked_sub(1)
+            .and_then(|index| state.attempts[index].0.as_deref());
+        let problem = match text {
+            None => Some("absent".to_string()),
+            Some(bytes) => attempt_problem(index as u64 + 1, bytes, earlier),
+        };
+        match (problem, hash.is_some() && *has) {
+            (Some(problem), _) => {
+                line(&format!("FAIL attempt {}: {problem}", index + 1));
+                worst = worst.max(FAIL);
+            }
+            (None, false) => line(&format!("attempt {}: no certificate", index + 1)),
+            (None, true) => {}
+        }
+    }
+    let totals = format!(
+        "Attempts: {}. Certificates: {}.",
+        attempts.len(),
+        state.certificates
+    );
     if worst > 0 {
+        line(&totals);
         return Ok(ExitCode::from(worst));
     }
     line(&format!(
-        "PASS anchor: each number from 1 to {newest} is good"
+        "PASS anchor: each number from 1 to {newest} is good. {totals}"
     ));
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `audit` keeps while it goes through the numbers: the newest seal before a number, the
+/// number of the certificates, and for each attempt its hash, if the file is there, and if a
+/// good certificate has it.
+struct Audit {
+    seal: u64,
+    certificates: u64,
+    attempts: Vec<(Option<String>, bool)>,
+}
+
+/// Says what is not good in the file of one attempt, or gives `None`. zerotrust makes the
+/// text again from its parts, as for a certificate. `earlier` is the hash of the attempt
+/// before it, if that file is there: the attempt must have that hash.
+fn attempt_problem(number: u64, bytes: &[u8], earlier: Option<&str>) -> Option<String> {
+    let before = std::str::from_utf8(bytes).ok().and_then(|text| {
+        let mut lines = text.lines().skip(2);
+        let seal: u64 = lines.next()?.strip_prefix("seal ")?.parse().ok()?;
+        let submission = lines.next()?.strip_prefix("submission ")?;
+        let before = lines.next()?.strip_prefix("before ")?;
+        // The first attempt has the word `none` in the place of that hash.
+        let known = match number {
+            1 => before == "none",
+            _ => seal::is_hash(before),
+        };
+        let known = known && seal > 0 && seal::is_hash(submission);
+        (known && seal::attempt((number, seal), submission, before) == text).then_some(before)
+    });
+    match (before, earlier) {
+        (None, _) => Some("it is not in the form that zerotrust writes".into()),
+        (Some(before), Some(earlier)) if before != earlier => Some(format!(
+            "it does not have the hash of attempt {}",
+            number - 1
+        )),
+        _ => None,
+    }
+}
+
+/// Adds the attempt of one validation to the anchor (SPEC.md, "Attempt"). Gives its number
+/// and its hash, as the last line of the certificate has them.
+fn tried(anchor: &Path, seal: u64, submission: &str) -> Result<String, String> {
+    let number = anchor::attempts(anchor)? + 1;
+    let before = anchor::attempt(anchor, number - 1)?;
+    let before = before.map_or("none".to_string(), |bytes| seal::sha256(&bytes));
+    let text = seal::attempt(
+        (number, seal),
+        &seal::sha256(submission.as_bytes()),
+        &before,
+    );
+    anchor::add_attempt(anchor, number, &text)?;
+    Ok(format!("{number} {}", seal::sha256(text.as_bytes())))
 }
 
 /// Examines one number for `audit`. Gives the line of a good seal or certificate, or the text
@@ -702,17 +814,21 @@ fn examine(
     number: u64,
     key: &[u8],
     seals: (Result<&[u8], &String>, Option<&[u8]>),
-    seal: &mut u64,
+    state: &mut Audit,
 ) -> Result<Result<String, String>, String> {
     let text = anchor::certificate(anchor, number)?;
     // A number with no file `certificate` is a seal, also if zerotrust cannot read it.
     let what = match text {
-        Some(_) => "certificate",
+        Some(_) => {
+            state.certificates += 1;
+            "certificate"
+        }
         None => {
-            *seal = number;
+            state.seal = number;
             "seal"
         }
     };
+    let seal = state.seal;
     let (signature, before) = (seals.0.map_err(String::clone)?, seals.1);
     if number > 1 && before.is_none() {
         return Err(format!(
@@ -730,15 +846,21 @@ fn examine(
             false => fail(NOT_GOOD),
         };
     };
-    let (Some(before), true) = (before, *seal > 0) else {
+    let (Some(before), true) = (before, seal > 0) else {
         return fail("the anchor has no seal before it");
     };
     match certified(anchor, number, key, text, (signature, before))? {
         None => fail(NOT_GOOD),
-        Some((named, ..)) if named != *seal => fail(&format!(
+        Some((named, ..)) if named != seal => fail(&format!(
             "it names seal {named}, but the seal before it is seal {seal}"
         )),
-        Some((_, outcome, _)) => {
+        Some((_, outcome, _, (tried, hash))) => {
+            // The certificate signed the hash of its attempt: that file must have these bytes.
+            let index = usize::try_from(tried - 1).unwrap_or(usize::MAX);
+            match state.attempts.get_mut(index) {
+                Some((Some(found), has)) if *found == hash => *has = true,
+                _ => return fail(&format!("its attempt {tried} is absent or changed")),
+            }
             let word = word_of(&outcome).0;
             Ok(Ok(format!("certificate {number} seal {seal} {word}")))
         }
@@ -989,10 +1111,15 @@ fn judge(
     }
     let made = outputs.trim_end_matches('/');
     manifest::make(made, project.dev())?;
-    let executed = run(&execute, seconds, None).map_err(|e| {
+    let none = |e: String| {
         let _ = fs::remove_dir(made);
         format!("{e} No submission ran.")
-    })?;
+    };
+    // `execute` can start after this line. Thus the attempt goes into the anchor here: the
+    // anchor keeps this validation also if the owner does not sign it, and if it does not end
+    // (SPEC.md, "Attempt"). An old folder of the outputs stopped `validate` before this line.
+    let attempt = tried(anchor, number, &work.1).map_err(none)?;
+    let executed = run(&execute, seconds, None).map_err(none)?;
     // After `execute` started, each problem is a cause of INCOMPLETE, and not an ERROR. A cause
     // has no text from a file: a submission can give a file its name.
     let judged: Result<(&str, Vec<u8>, String), String> = 'judged: {
@@ -1103,6 +1230,9 @@ fn judge(
         }
         Err(cause) => (format!("INCOMPLETE: {cause}"), Vec::new(), work.1),
     };
+    line(
+        "zerotrust did not examine the box. If the submission can read the labels, this outcome means nothing.",
+    );
     line(&format!("Outcome: {outcome}"));
     // The certificate is complete here, before the passphrase: zerotrust reads no file of the
     // project after this line (SPEC.md, the row of Stage 3). The owner can wait a long time
@@ -1118,7 +1248,8 @@ fn judge(
         "To approve certificate {next} of seal {number}, give your passphrase. To stop, press Enter with no passphrase."
     ));
     let numbers = (next, number);
-    let text = seal::certificate(numbers, work.as_bytes(), &measurement, &outcome, &before);
+    let parts = (work.as_bytes(), &measurement[..]);
+    let text = seal::certificate(numbers, parts.0, parts.1, &outcome, &before, &attempt);
     seen()?;
     let signature = seal::sign(&text, key_file)?;
     if !seal::is_good(&signature, &key, &text) {
