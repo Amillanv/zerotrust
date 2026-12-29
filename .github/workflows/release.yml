@@ -178,7 +178,7 @@ jobs:
       - name: The tag is at the commit that the job `build` used
         run: |
           set -euo pipefail
-          now="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq .sha)"
+          now="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)"
           if [ "$now" != "$GITHUB_SHA" ]; then
             echo "The tag $GITHUB_REF_NAME is at the commit $now now. This run built the commit $GITHUB_SHA. Push a new tag."
             exit 1
