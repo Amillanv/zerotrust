@@ -2,9 +2,11 @@
 
 The newest release is first. The tag of a release is `v` and the version, for example `v0.1.0-alpha.1`.
 
-## 0.1.0-alpha.2
+## 0.1.0-alpha.3
 
 It adds Stage 3 of [SPEC.md](SPEC.md): `validate` judges the work of an agent with the evaluation of the owner. No independent person examined the code.
+
+The version 0.1.0-alpha.2 has a tag and no release. This release has the same code with a new version number.
 
 ### What it can do
 
