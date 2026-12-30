@@ -1,6 +1,6 @@
 [package]
 name = "zerotrust-cli"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 rust-version = "1.85"
 description = "zerotrust: deterministic verification of protected data, independent of the agent that does the work."
